@@ -8,8 +8,9 @@ import { Plugin } from "@opencode/plugin"
 import { mkdirSync } from "node:fs"
 import path from "node:path"
 import { parseConfig } from "./config.ts"
-import { createRepoCache } from "./git.ts"
+import { createRepoCache, type SyncResult } from "./git.ts"
 import { dataRoot } from "./paths.ts"
+import { redactUrls } from "./redact.ts"
 import { buildSnapshot } from "./snapshot.ts"
 import type {
   Config,
@@ -94,20 +95,60 @@ function missingKey(sources: readonly GitSource[]): string {
     .join("\n")
 }
 
-/** Human-readable list of MCP names that were added, removed or changed. */
+/**
+ * Human-readable list of MCP names that were added, removed or changed.
+ * Only servers whose owning plugin was already loaded in the previous
+ * snapshot take part: a plugin seen for the first time (first clone, or its
+ * source only now available) brings its servers without a warning, and a
+ * marketplace that never clones cannot silence other marketplaces' changes.
+ */
 function mcpChanges(previous: Snapshot, next: Snapshot): string[] {
+  const previouslyLoaded = new Set(previous.loaded)
+  const ownedBefore = (name: string): boolean => {
+    const owner = previous.mcpOwners[name]
+    return owner !== undefined && previouslyLoaded.has(owner)
+  }
+  const ownedAfter = (name: string): boolean => {
+    const owner = next.mcpOwners[name]
+    return owner !== undefined && previouslyLoaded.has(owner)
+  }
+
   const parts: string[] = []
   const previousNames = new Set(Object.keys(previous.mcp))
   const nextNames = new Set(Object.keys(next.mcp))
-  const added = [...nextNames].filter((name) => !previousNames.has(name)).sort()
-  const removed = [...previousNames].filter((name) => !nextNames.has(name)).sort()
+  const added = [...nextNames]
+    .filter((name) => !previousNames.has(name) && ownedAfter(name))
+    .sort()
+  const removed = [...previousNames]
+    .filter((name) => !nextNames.has(name) && ownedBefore(name))
+    .sort()
   const changed = [...nextNames]
-    .filter((name) => previousNames.has(name) && canonical(next.mcp[name]) !== canonical(previous.mcp[name]))
+    .filter(
+      (name) =>
+        previousNames.has(name) &&
+        ownedBefore(name) &&
+        ownedAfter(name) &&
+        canonical(next.mcp[name]) !== canonical(previous.mcp[name]),
+    )
     .sort()
   if (added.length > 0) parts.push(`added ${added.join(", ")}`)
   if (removed.length > 0) parts.push(`removed ${removed.join(", ")}`)
   if (changed.length > 0) parts.push(`changed ${changed.join(", ")}`)
   return parts
+}
+
+/** Log every update that moved a clone to a different commit (never a first clone). */
+function logCommitUpdates(sources: readonly GitSource[], results: readonly SyncResult[]): void {
+  for (const [index, result] of results.entries()) {
+    const source = sources[index]
+    if (source === undefined || !result.changed) continue
+    const { oldCommit, newCommit } = result
+    if (oldCommit === undefined || newCommit === undefined || oldCommit === newCommit) continue
+    warn({
+      scope: `repo:${redactUrls(source.url)}`,
+      message: `updated ${oldCommit.slice(0, 12)} -> ${newCommit.slice(0, 12)}`,
+    })
+  }
 }
 
 // The skill/MCP editor surface used here. `@opencode/plugin` brands the ID and
@@ -222,10 +263,10 @@ export default Plugin.define({
       const publish = async (next: Snapshot): Promise<void> => {
         if (stopped) return
         const changed = !sameContent(current, next)
-        // On first startup the snapshot is empty (or partial) because clones
-        // are still missing; servers appearing after that first clone are
-        // expected and are not a change warning.
-        if (changed && current.missing.length === 0) {
+        // mcpChanges itself skips servers of plugins that were not loaded in
+        // the previous snapshot, so a first clone stays quiet while a broken
+        // marketplace cannot hide changes from the others.
+        if (changed) {
           const changes = mcpChanges(current, next)
           if (changes.length > 0) {
             warn({
@@ -246,6 +287,7 @@ export default Plugin.define({
           .map((marketplace) => marketplace.source)
           .filter((source): source is GitSource => source.kind === "git")
         const results = await Promise.all(markets.map((source) => cache.sync(source, { maxAgeHours })))
+        logCommitUpdates(markets, results)
         for (const result of results) if (result.warning !== undefined) warn(result.warning)
         if (stopped) return
 
@@ -259,6 +301,7 @@ export default Plugin.define({
           if (snapshot.missing.length === 0) break
           const missing = snapshot.missing
           const synced = await Promise.all(missing.map((source) => cache.sync(source, { maxAgeHours })))
+          logCommitUpdates(missing, synced)
           for (const result of synced) if (result.warning !== undefined) warn(result.warning)
           if (stopped) return
 

@@ -153,34 +153,42 @@ interface Fixture {
   url: string
 }
 
-function writeMarketplace(work: string, servers: string[] = ["echo"]): void {
+function writeMarketplace(
+  work: string,
+  servers: string[] = ["echo"],
+  pluginName = "alpha",
+): void {
   mkdirSync(join(work, ".claude-plugin"), { recursive: true })
-  mkdirSync(join(work, "plugins", "alpha", ".claude-plugin"), { recursive: true })
-  mkdirSync(join(work, "plugins", "alpha", "skills", "hello"), { recursive: true })
+  mkdirSync(join(work, "plugins", pluginName, ".claude-plugin"), { recursive: true })
+  mkdirSync(join(work, "plugins", pluginName, "skills", "hello"), { recursive: true })
   writeFileSync(
     join(work, ".claude-plugin", "marketplace.json"),
-    JSON.stringify({ name: "entry-market", plugins: [{ name: "alpha", source: "./plugins/alpha" }] }),
+    JSON.stringify({
+      name: "entry-market",
+      plugins: [{ name: pluginName, source: `./plugins/${pluginName}` }],
+    }),
   )
   writeFileSync(
-    join(work, "plugins", "alpha", ".claude-plugin", "plugin.json"),
-    JSON.stringify({ name: "alpha", version: "1.0.0" }),
+    join(work, "plugins", pluginName, ".claude-plugin", "plugin.json"),
+    JSON.stringify({ name: pluginName, version: "1.0.0" }),
   )
   writeFileSync(
-    join(work, "plugins", "alpha", "skills", "hello", "SKILL.md"),
+    join(work, "plugins", pluginName, "skills", "hello", "SKILL.md"),
     "---\nname: Hello\ndescription: from the entry fixture\n---\nSay hello.\n",
   )
   const mcpServers: Record<string, unknown> = {}
   for (const name of servers) mcpServers[name] = { command: "node", args: ["server.mjs"] }
-  writeFileSync(join(work, "plugins", "alpha", ".mcp.json"), JSON.stringify({ mcpServers }))
+  writeFileSync(join(work, "plugins", pluginName, ".mcp.json"), JSON.stringify({ mcpServers }))
 }
 
-function initFixture(base: string): Fixture {
+function initFixture(base: string, pluginName = "alpha"): Fixture {
+  mkdirSync(base, { recursive: true })
   const remote = join(base, "remote.git")
   git(["init", "--bare", "-b", "main", remote])
 
   const work = join(base, "work")
   git(["init", "-b", "main", work])
-  writeMarketplace(work)
+  writeMarketplace(work, ["echo"], pluginName)
   git(["add", "."], work)
   git(["commit", "-m", "initial"], work)
   git(["remote", "add", "origin", fileUrl(remote)], work)
@@ -268,8 +276,10 @@ describe("plugin entry point", () => {
     expect(fake.mcpNames).toEqual(["alpha-echo"])
     expect(fake.mcpReloads).toBeGreaterThan(0)
 
-    // The first fill after a clone is not an MCP change warning.
+    // The first fill after a clone is not an MCP change warning, and a first
+    // clone never logs an old -> new commit line.
     expect(warnings.some((line) => line.includes("MCP servers changed"))).toBe(false)
+    expect(warnings.some((line) => /: updated [0-9a-f]{12} -> [0-9a-f]{12}/.test(line))).toBe(false)
 
     await cleanup()
   })
@@ -342,6 +352,88 @@ describe("plugin entry point", () => {
     const changeWarnings = warnings.filter((line) => line.includes("MCP servers changed"))
     expect(changeWarnings.length).toBe(1)
     expect(changeWarnings[0]).toContain("alpha-second")
+
+    await cleanup()
+  })
+
+  test("a marketplace that never clones does not hide another marketplace's MCP changes", async () => {
+    // A second, healthy marketplace whose server does not change.
+    const other = initFixture(join(base, "other"), "beta")
+
+    const cache = createRepoCache({ root: dataRoot })
+    expect((await cache.sync(source(fixture), { maxAgeHours: 0 })).warning).toBeUndefined()
+    expect((await cache.sync(source(other), { maxAgeHours: 0 })).warning).toBeUndefined()
+
+    // The first marketplace gains a server on its remote.
+    writeMarketplace(fixture.work, ["echo", "second"])
+    git(["add", "."], fixture.work)
+    git(["commit", "-m", "add second server"], fixture.work)
+    git(["push", "origin", "main"], fixture.work)
+
+    // Only the first clone is stale, so only it is fetched.
+    const statePath = join(dataRoot, "state.json")
+    const state = JSON.parse(readFileSync(statePath, "utf8")) as {
+      repos: Record<string, { lastFetchAt?: number }>
+    }
+    state.repos[repoKey(source(fixture))]!.lastFetchAt = 0
+    writeFileSync(statePath, JSON.stringify(state))
+
+    const brokenUrl = fileUrl(join(base, "does-not-exist.git"))
+    const fake = new FakeContext(
+      {
+        marketplaces: {
+          broken: { source: brokenUrl },
+          market: { source: fixture.url },
+          other: { source: other.url },
+        },
+        plugins: { "alpha@market": true, "beta@other": true },
+        updateIntervalHours: 24,
+      },
+      join(base, "project"),
+    )
+    const cleanup = await runSetup(fake)
+    expect(fake.mcpNames).toEqual(["alpha-echo", "beta-echo"])
+
+    await waitFor(() => fake.mcpNames.includes("alpha-second"))
+    // The failing marketplace really was attempted.
+    expect(warnings.some((line) => line.includes("clone failed"))).toBe(true)
+
+    const changeWarnings = warnings.filter((line) => line.includes("MCP servers changed"))
+    expect(changeWarnings.length).toBe(1)
+    expect(changeWarnings[0]).toContain("alpha-second")
+    expect(changeWarnings[0]).not.toContain("beta-echo")
+
+    await cleanup()
+  })
+
+  test("an update logs the old and new commit", async () => {
+    const cache = createRepoCache({ root: dataRoot })
+    await cache.sync(source(fixture), { maxAgeHours: 0 })
+    const oldCommit = git(["rev-parse", "HEAD"], fixture.work)
+
+    writeMarketplace(fixture.work, ["echo", "second"])
+    git(["add", "."], fixture.work)
+    git(["commit", "-m", "update"], fixture.work)
+    git(["push", "origin", "main"], fixture.work)
+    const newCommit = git(["rev-parse", "HEAD"], fixture.work)
+    expect(newCommit).not.toBe(oldCommit)
+
+    const statePath = join(dataRoot, "state.json")
+    const state = JSON.parse(readFileSync(statePath, "utf8")) as {
+      repos: Record<string, { lastFetchAt?: number }>
+    }
+    state.repos[repoKey(source(fixture))]!.lastFetchAt = 0
+    writeFileSync(statePath, JSON.stringify(state))
+
+    const fake = new FakeContext(
+      options(fixture, { updateIntervalHours: 24 }),
+      join(base, "project"),
+    )
+    const cleanup = await runSetup(fake)
+
+    const expected = `repo:${fixture.url}: updated ${oldCommit.slice(0, 12)} -> ${newCommit.slice(0, 12)}`
+    await waitFor(() => warnings.some((line) => line.includes(expected)))
+    expect(warnings.some((line) => line.includes(expected))).toBe(true)
 
     await cleanup()
   })
