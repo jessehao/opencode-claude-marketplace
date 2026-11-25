@@ -58,6 +58,8 @@ Everything lives in the plugin's `options` in `opencode.json(c)` (read as `ctx.o
   `defaultEnabled` is ignored: listing a plugin is the install step.
 - `mcp: false` on a plugin registers its skills but not its MCP servers. MCP servers are on by
   default for an enabled plugin, as in Claude Code and Codex: enabling a plugin is the trust decision.
+- `namespace` on a plugin (object form) overrides the namespace used for its skill IDs and MCP names;
+  it is how a user resolves two enabled plugins that share a name across marketplaces.
 - `updateIntervalHours` (default 24, minimum 1; `0` = never fetch automatically).
 - Names: marketplace and plugin names must match `^[a-z0-9][a-z0-9._-]{0,63}$` (case-insensitive).
   Invalid entries are skipped with a warning. Two marketplaces with the same source are allowed and
@@ -71,7 +73,7 @@ All state lives under `<base>/opencode-claude-marketplace/`, where `<base>` is `
 repos, but references are exposed to the model as context, so it is not used.
 
 ```
-repos/<sha256(normalized url)[0..16]>/        one shallow clone per distinct git URL (+ ref)
+repos/<sha256(url|ref|sha)[0..16]>/          one shallow clone per distinct (normalized URL, ref, sha)
 repos/<...>.lock/                             cross-process lock (mkdir-based)
 plugin-data/<marketplace>--<plugin>/          ${CLAUDE_PLUGIN_DATA}, created on first use
 state.json                                    per repo: url, ref, resolved commit, last fetch time
@@ -89,9 +91,16 @@ the same repo share it.
 - Clone: `clone --depth 1 --single-branch --no-recurse-submodules [--branch <ref>]` into a temporary
   sibling directory, then rename into place, so a crash never leaves a half clone. Submodules are not
   fetched in phase 1 (documented gap).
-- `sha` pins in a source: `fetch --depth 1 origin <sha>` and check it out detached.
+- `sha` pins in a source: `fetch --depth 1 origin <sha>` and check it out detached. Some servers
+  refuse fetching by SHA; then fall back to a full fetch of the ref and check the SHA out locally; if
+  that fails too, warn "cannot pin to <sha>" and skip what needs it. A pinned clone is never updated.
 - Update: `fetch --depth 1 origin <ref or HEAD>` then `checkout --detach FETCH_HEAD`. Clones are a
-  read-only cache, so they simply follow the remote (force pushes included), as Claude Code does.
+  read-only cache and follow the remote, force pushes included. Every update logs the old and new
+  commit. (Claude Code differs here: it re-installs a plugin when its `version` changes. Following
+  commits is simpler and keeps unversioned marketplaces fresh.)
+- When an update changes a plugin's MCP servers (added, removed, or a different command, URL or
+  environment), a warning names the plugin and the servers, because new commands will start without
+  the user doing anything.
 - Locking: an in-process promise map per repo key (one OpenCode server can load the plugin for several
   locations) plus a `mkdir` lock directory across processes (the background service and a
   `--standalone` run may start together). A lock older than 10 minutes is treated as stale.
@@ -133,8 +142,12 @@ Claude Code plugins reference ("Marketplace entries and the manifest") specifies
   `mcpServers` merge after the manifest's;
 - `plugin.json` with `strict: false` and component keys in the entry: conflict, plugin skipped.
 
-The namespace used for skill IDs and MCP names is the manifest `name` when present, else the entry
-name. When they differ, a warning says so (the config key still uses the entry name).
+The namespace used for skill IDs and MCP names is the plugin's configured `namespace`, else the
+manifest `name`, else the entry name, normalized to kebab-case (every run of characters outside
+`[a-z0-9]` becomes `-`). When manifest and entry names differ, a warning says so (the config key still
+uses the entry name). When two enabled plugins end up with the same namespace (for example `writing`
+in two marketplaces), the later one in config order is skipped with a warning that names both and
+suggests `namespace`; nothing is silently overwritten.
 
 A plugin that the config enables but the marketplace no longer lists: warning, nothing registered,
 clone kept.
@@ -154,7 +167,9 @@ A listed path that contains `SKILL.md` is one skill; otherwise its direct subdir
 Registration (`Skill.Info`: required `id`, `name`, `path`, `content`; optional `description`,
 `autoinvoke`):
 
-- **id**: `<namespace>-<skill directory name>`, lowercased. OpenCode's portable ID form is lowercase
+- **id**: `<namespace>-<skill directory name>`, normalized to kebab-case like the namespace. Always
+  prefixed, never only on conflict, so an ID does not change when other plugins are toggled.
+  OpenCode's portable ID form is lowercase
   kebab-case (its own nested skills take the leaf name, not a path), and its `@id` mentions are built
   for that form; `:` and `/` work at runtime but are outside the documented form. When two enabled
   plugins provide the same real `SKILL.md`, the first plugin in config order keeps it and the others
@@ -167,6 +182,10 @@ Registration (`Skill.Info`: required `id`, `name`, `path`, `content`; optional `
 - **path**: the real path of `SKILL.md`. OpenCode gives the model its directory as the base directory
   and lists up to 10 supporting files, so `references/` and `scripts/` keep working.
 - `disable-model-invocation: true` → `autoinvoke: false`.
+
+Known limits, stated in the README: `${CLAUDE_PLUGIN_ROOT}` is substituted in `SKILL.md` only, not
+in supporting files such as `references/*.md` (the model still gets the base directory); references
+to Claude Code's `/plugin:skill` names inside skill text do not match the OpenCode IDs.
 
 ## MCP servers
 
@@ -181,14 +200,15 @@ bundles are unsupported in phase 1.
 | `{ type: "http", url, headers? }` | `{ type: "remote", url, headers }` |
 | `{ type: "sse" \| "ws", ... }` | unsupported: warning, server skipped |
 
-- `${CLAUDE_PLUGIN_ROOT}`, `${CLAUDE_PLUGIN_DATA}` and `${CLAUDE_PROJECT_DIR}` (from
-  `ctx.location.directory`) are substituted in `command`, `args`, `env`, `cwd`, `url` and `headers`;
+- `${CLAUDE_PLUGIN_ROOT}`, `${CLAUDE_PLUGIN_DATA}` and `${CLAUDE_PROJECT_DIR}` (the project root from
+  `ctx.location.project` when present, else `ctx.location.directory`) are substituted in `command`, `args`, `env`, `cwd`, `url` and `headers`;
   for local servers all three are also added to `environment`, as Claude Code exports them.
 - `${VAR}` and `${VAR:-default}` are resolved from `process.env` at snapshot time and never written to
   disk. A variable that is unset and has no default skips that server with a warning.
 - `${user_config.KEY}` cannot be resolved (no `userConfig` in phase 1): the server is skipped with a
   warning that names the key.
-- `command` is used as one executable; it is never split or passed to a shell.
+- `command` is used as one executable; it is never split or passed to a shell. A `command` that
+  contains whitespace gets its own warning, since it will almost certainly fail to start.
 - Name: `<namespace>-<server>`, so plugin servers cannot replace the user's own. Registration is
   runtime-only; the user's `opencode.json` is never edited (spike: file hash unchanged).
 
@@ -234,6 +254,26 @@ copy), so it is a dev dependency used for types only. Tests run with `bun test`.
 - End to end (`scripts/e2e.sh`, adapted from `spike/run.sh`): an isolated OpenCode (`XDG_*` in a temp
   dir, `opencode serve` + `OPENCODE_PASSWORD`, polling) loading this plugin with a fixture
   marketplace served over `file://`; asserts the skills and MCP servers that `opencode api skill.list`
-  and `opencode mcp list` report, that a disabled plugin contributes nothing, and that `opencode.json`
-  is unchanged.
+  and `opencode mcp list` report, that `opencode.json` is unchanged, and that disabling a plugin in the
+  config removes its skills and MCP servers and stops the server process (the fixture MCP server
+  writes its pid).
 - Acceptance (manual, real network): the same harness with two real marketplaces.
+
+## Review notes
+
+Pair-reviewed by a second model family (DeepSeek V4.1 Flash, two rounds, 2026-11-25). Adopted:
+synchronous side-effect-free transforms, cross-process locks, URL-keyed clones, namespace collisions
+as warnings plus a `namespace` override, cache key including ref and sha, SHA-fetch fallback, MCP
+change warnings on update, whitespace-in-`command` warning, kebab normalization, pid-checked disable
+in the e2e test. Not adopted, with reasons:
+
+- *MCP off by default, opt-in per plugin.* Listing a plugin is already an explicit opt-in, and Claude
+  Code and Codex start a plugin's MCP servers when it is enabled; `mcp: false` covers the opposite
+  wish. The real gap the reviewer named, commands changing on auto-update, is covered by the MCP
+  change warning and `updateIntervalHours: 0`.
+- *Fast-forward-only updates.* The clones are a read-only cache; a shallow clone cannot tell a force
+  push from a normal one cheaply, and refusing it would leave the user stuck on a commit the
+  marketplace withdrew. Old and new commits are logged instead.
+- *Never scan the default `skills/` when the entry lists skills.* Claude Code limits that rule to
+  entries whose source is the marketplace root; marketplaces are written and tested against Claude
+  Code, so phase 1 follows its rule exactly.
