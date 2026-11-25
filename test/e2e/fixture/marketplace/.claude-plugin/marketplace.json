@@ -1,0 +1,10 @@
+{
+  "name": "e2e-market",
+  "owner": { "name": "e2e" },
+  "plugins": [
+    { "name": "alpha", "source": "./plugins/alpha" },
+    { "name": "beta", "source": "./plugins/beta" },
+    { "name": "flat-one", "source": "./skills", "skills": ["./first"] },
+    { "name": "flat-two", "source": "./skills", "skills": ["./second", "./first"] }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "echo": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/echo-server.mjs"],
+      "env": {
+        "CM_E2E_PID_FILE": "${CM_E2E_PID_FILE}"
+      }
+    }
+  }
+}

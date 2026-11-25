@@ -1,0 +1,5 @@
+{
+  "name": "alpha",
+  "version": "1.0.0",
+  "description": "E2E plugin with a skill and one stdio MCP server"
+}
