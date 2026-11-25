@@ -120,6 +120,23 @@ describe("buildSnapshot", () => {
     expect(skill?.id).toBe("whole")
   })
 
+  test("single-skill plugin: SKILL.md at the plugin root with no skills/ and no skills key", () => {
+    // The layout of marketplaces that publish one plugin per skill.
+    const market = tempDir()
+    mkdirSync(path.join(market, ".claude-plugin"))
+    mkdirSync(path.join(market, "skills", "solo", ".claude-plugin"), { recursive: true })
+    writeFileSync(
+      path.join(market, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({ name: "m", plugins: [{ name: "solo", source: "./skills/solo", strict: false }] }),
+    )
+    writeFileSync(path.join(market, "skills", "solo", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "solo" }))
+    writeFileSync(path.join(market, "skills", "solo", "SKILL.md"), "---\nname: solo\ndescription: One skill\n---\nRoot ${CLAUDE_PLUGIN_ROOT}\n")
+    const snap = buildSnapshot(configOf({ m: market }, { "solo@m": true }), makeEnv())
+    expect(snap.warnings).toEqual([])
+    expect(snap.skills.map((s) => s.id)).toEqual(["solo"])
+    expect(snap.skills[0]?.content).not.toContain("${CLAUDE_PLUGIN_ROOT}")
+  })
+
   test("namespace conflict: the later plugin in config order is skipped with a hint", () => {
     // A second marketplace listing its own "writer" with different files, so
     // the two plugins really compete for the namespace.

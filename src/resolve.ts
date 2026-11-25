@@ -107,6 +107,15 @@ export function resolvePlugin(input: ResolveInput): ResolveResult {
   if (input.sourceIsMarketplaceRoot && hasPaths(entrySkills)) {
     addSkillPaths(entrySkills, "entry", skillDirs, input, warn)
     addSkillPaths(manifestSkills, "plugin.json", skillDirs, input, warn)
+  } else if (
+    // Single-skill plugin (Claude Code plugins reference, "Standard layout"): SKILL.md
+    // at the plugin root, no skills/ directory and no skills key anywhere.
+    entrySkills === undefined &&
+    manifestSkills === undefined &&
+    !isDirectory(path.join(input.pluginRoot, "skills")) &&
+    existsSync(path.join(input.pluginRoot, "SKILL.md"))
+  ) {
+    skillDirs.push(input.pluginRoot)
   } else {
     skillDirs.push(path.join(input.pluginRoot, "skills"))
     addSkillPaths(manifestSkills, "plugin.json", skillDirs, input, warn)

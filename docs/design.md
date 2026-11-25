@@ -155,7 +155,10 @@ clone kept.
 
 ## Skills
 
-Skill directories for a plugin, in order:
+A plugin with `SKILL.md` at its root, no `skills/` directory and no `skills` key in the entry or
+manifest is a single-skill plugin: its root is its one skill, with the namespace as the ID (Claude
+Code plugins reference, "Standard layout"; marketplaces that publish one plugin per skill use it).
+Otherwise, skill directories for a plugin, in order:
 
 1. `<root>/skills/*/` (the default location). Exception, as in Claude Code: when the entry's source is
    the marketplace root and the entry lists `skills`, only the listed ones load.
