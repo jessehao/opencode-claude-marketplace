@@ -6,7 +6,9 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs"
@@ -92,6 +94,35 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+/** A script that proves git executed `--upload-pack` pointing at it. */
+function writeMarkerScript(path: string, marker: string): void {
+  writeFileSync(path, `#!/bin/sh\ntouch ${shellQuote(marker)}\n`, { mode: 0o755 })
+}
+
+/** Prepend a git wrapper that sleeps on `clone`, then restore the old PATH. */
+function installSlowCloneGit(base: string, delaySeconds: number): () => void {
+  const realGit = execFileSync("sh", ["-c", "command -v git"], {
+    encoding: "utf8",
+    env: process.env,
+  }).trim()
+  const bin = join(base, "slow-bin")
+  mkdirSync(bin)
+  writeFileSync(
+    join(bin, "git"),
+    `#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "clone" ]; then sleep ${delaySeconds}; break; fi\ndone\nexec ${shellQuote(realGit)} "$@"\n`,
+    { mode: 0o755 },
+  )
+  const previousPath = process.env.PATH
+  process.env.PATH = `${bin}:${previousPath ?? ""}`
+  return () => {
+    process.env.PATH = previousPath
+  }
+}
+
 function temporaryEntries(root: string): string[] {
   const repos = join(root, "repos")
   if (!existsSync(repos)) return []
@@ -115,7 +146,9 @@ describe("git repository cache", () => {
     rmSync(base, { recursive: true, force: true })
   })
 
-  function cache(extra: { timeoutMs?: number; lockStaleMs?: number } = {}) {
+  function cache(
+    extra: { timeoutMs?: number; lockStaleMs?: number; lockHeartbeatMs?: number } = {},
+  ) {
     return createRepoCache({ root: dataRoot, now: () => clock, ...extra })
   }
 
@@ -258,6 +291,47 @@ describe("git repository cache", () => {
     expect(temporaryEntries(dataRoot)).toEqual([])
   })
 
+  test("a sha that looks like a git option is rejected before git runs", async () => {
+    const marker = join(base, "sha-marker")
+    const payload = join(base, "sha-payload")
+    writeMarkerScript(payload, marker)
+    const repoCache = cache()
+    const src = source({ sha: `--upload-pack=${payload}` })
+
+    const result = await repoCache.sync(src, { maxAgeHours: 24 })
+
+    expect(result.changed).toBe(false)
+    expect(result.path).toBeUndefined()
+    expect(result.warning).toBeDefined()
+    expect(result.warning!.message).toContain("invalid sha")
+    expect(existsSync(marker)).toBe(false)
+    expect(repoCache.lookup(src)).toBeUndefined()
+    expect(temporaryEntries(dataRoot)).toEqual([])
+  })
+
+  test("a ref that looks like a git option is rejected before git runs", async () => {
+    const marker = join(base, "ref-marker")
+    const payload = join(base, "ref-payload")
+    writeMarkerScript(payload, marker)
+    const malicious = `--upload-pack=${payload}`
+    const repoCache = cache()
+    const first = await repoCache.sync(source(), { maxAgeHours: 24 })
+    expect(first.warning).toBeUndefined()
+
+    // Seed a complete checkout under the key the malicious ref would use, so
+    // without validation the update fetch would consume the ref as an option.
+    mkdirSync(join(dataRoot, "repos"), { recursive: true })
+    renameSync(first.path!, join(dataRoot, "repos", repoKey(source({ ref: malicious }))))
+
+    const result = await repoCache.sync(source({ ref: malicious }), { maxAgeHours: 24 })
+
+    expect(result.changed).toBe(false)
+    expect(result.path).toBeUndefined()
+    expect(result.warning).toBeDefined()
+    expect(result.warning!.message).toContain("invalid ref")
+    expect(existsSync(marker)).toBe(false)
+  })
+
   test("a missing remote becomes a warning, not an exception", async () => {
     const repoCache = cache()
     const src: GitSource = {
@@ -308,6 +382,23 @@ describe("git repository cache", () => {
     const text = JSON.stringify(result.warning)
     expect(text).not.toContain("user:pass")
     expect(result.warning!.scope).toBe(`repo:file://localhost${missing}`)
+  })
+
+  test("warnings redact a password that itself contains @ from scope and message", async () => {
+    const src: GitSource = {
+      kind: "git",
+      url: "https://user:p@ss@127.0.0.1:1/repo.git",
+    }
+    const repoCache = cache({ timeoutMs: 10_000 })
+
+    const result = await repoCache.sync(src, { maxAgeHours: 24 })
+
+    expect(result.warning).toBeDefined()
+    for (const text of [result.warning!.scope, result.warning!.message]) {
+      expect(text).not.toContain("p@ss")
+      expect(text).not.toContain("ss@")
+    }
+    expect(result.warning!.scope).toBe("repo:https://127.0.0.1:1/repo.git")
   })
 
   test("two concurrent syncs in one process share one clone", async () => {
@@ -385,6 +476,76 @@ describe("git repository cache", () => {
     expect(result.warning).toBeUndefined()
     expect(result.changed).toBe(true)
     expect(existsSync(lock)).toBe(false)
+  })
+
+  test("a waiter waits past the git timeout until a dead lock can expire", async () => {
+    const lockStaleMs = 2_500
+    const repoCache = cache({ lockStaleMs, lockHeartbeatMs: 100, timeoutMs: 2_000 })
+    const src = source()
+    const key = repoKey(src)
+    mkdirSync(join(dataRoot, "repos"), { recursive: true })
+    const lock = join(dataRoot, "repos", `${key}.lock`)
+    mkdirSync(lock)
+    const fresh = new Date(clock)
+    utimesSync(lock, fresh, fresh)
+
+    let settled = false
+    const promise = repoCache.sync(src, { maxAgeHours: 24 }).finally(() => {
+      settled = true
+    })
+
+    await sleep(2_100)
+    expect(settled).toBe(false)
+    expect(existsSync(lock)).toBe(true)
+
+    clock += lockStaleMs + 100
+    const result = await promise
+
+    expect(result.warning).toBeUndefined()
+    expect(result.changed).toBe(true)
+    expect(existsSync(lock)).toBe(false)
+  })
+
+  test("a heartbeat keeps a live lock from being taken over past lockStaleMs", async () => {
+    const lockStaleMs = 120
+    const lockHeartbeatMs = 20
+    const repoCache = cache({ lockStaleMs, lockHeartbeatMs, timeoutMs: 10_000 })
+    const otherCache = cache({ lockStaleMs, lockHeartbeatMs, timeoutMs: 10_000 })
+    const src = source()
+    const key = repoKey(src)
+    const lock = join(dataRoot, "repos", `${key}.lock`)
+    const restorePath = installSlowCloneGit(base, 0.6)
+
+    try {
+      const holderPromise = repoCache.sync(src, { maxAgeHours: 24 })
+      for (let i = 0; i < 200; i++) {
+        if (existsSync(lock) && existsSync(join(lock, "owner"))) break
+        await sleep(5)
+      }
+      expect(existsSync(lock)).toBe(true)
+      const owner = readFileSync(join(lock, "owner"), "utf8")
+
+      // Let the injected clock pass the stale threshold; the heartbeat runs in
+      // real time and must move the lock's mtime with the clock.
+      clock += lockStaleMs + 500
+      await sleep(lockHeartbeatMs * 3)
+      expect(statSync(lock).mtimeMs).toBeGreaterThanOrEqual(clock - 1)
+
+      const waiterPromise = otherCache.sync(src, { maxAgeHours: 24 })
+      await sleep(lockStaleMs * 2)
+      expect(existsSync(lock)).toBe(true)
+      expect(readFileSync(join(lock, "owner"), "utf8")).toBe(owner)
+
+      const holder = await holderPromise
+      const waiter = await waiterPromise
+      expect(holder.warning).toBeUndefined()
+      expect(holder.changed).toBe(true)
+      expect(waiter.warning).toBeUndefined()
+      expect(waiter.changed).toBe(false)
+      expect(waiter.path).toBe(holder.path)
+    } finally {
+      restorePath()
+    }
   })
 
   test("a fresh lock makes the second caller wait, then proceeds", async () => {
