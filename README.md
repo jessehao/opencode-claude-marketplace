@@ -14,13 +14,14 @@ It does not read or sync Claude Code's own install state. Each tool keeps its ow
 ## Install
 
 Add the plugin to `plugins` in `opencode.json` (global: `~/.config/opencode/opencode.json`) with its
-options. From a local checkout:
+options. `github:jessehao/opencode-claude-marketplace#main` follows the `main` branch: OpenCode checks
+it for updates on startup and every 24 hours. Pin a tag or commit instead to stay on one version.
 
 ```jsonc
 {
   "plugins": [
     {
-      "package": "/path/to/opencode-claude-marketplace",
+      "package": "github:jessehao/opencode-claude-marketplace#main",
       "options": {
         "marketplaces": {
           "acme": { "source": "github:acme/claude-plugins" }
@@ -34,7 +35,8 @@ options. From a local checkout:
 }
 ```
 
-OpenCode reloads plugins when the config changes, so edits take effect without a restart.
+To work on the plugin itself, point `package` at a local checkout instead. OpenCode reloads plugins
+when the config changes, so edits take effect without a restart.
 
 ## Options
 
@@ -91,9 +93,12 @@ data directory.
 
 ## Troubleshooting
 
-Every problem is logged as a warning starting with `[claude-marketplace]` in OpenCode's server log
-(run `opencode serve --print-logs` to see it live). Typical ones: a plugin name not listed in its
-marketplace, a clone that failed (credentials, network), an unsupported component.
+Every problem is printed as a warning starting with `[claude-marketplace]` on the OpenCode server's
+standard error. OpenCode's background service does not keep these lines in its log file, so to see
+them run a server in the foreground with `opencode serve --print-logs`. Typical ones: a plugin name
+not listed in its marketplace, a clone that failed (credentials, network), an unsupported component.
+
+`opencode api skill.list` and `opencode mcp list` show what was registered.
 
 ## Known limits
 
@@ -103,3 +108,7 @@ marketplace, a clone that failed (credentials, network), an unsupported componen
 ## Development
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE)

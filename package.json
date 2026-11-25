@@ -1,18 +1,32 @@
 {
   "name": "opencode-claude-marketplace",
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "Install Claude Code plugin marketplaces in OpenCode: skills and MCP servers, enabled per plugin in OpenCode's own config",
+  "license": "MIT",
   "private": true,
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jessehao/opencode-claude-marketplace.git"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "claude-code",
+    "marketplace",
+    "skills",
+    "mcp"
+  ],
   "exports": {
     ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json"
   },
   "devDependencies": {
     "@opencode/plugin": "2.4.1",
     "@types/bun": "1.4.5",
     "typescript": "7.0.2"
-  },
-  "scripts": {
-    "test": "bun test",
-    "typecheck": "tsc -p tsconfig.json"
   }
 }
