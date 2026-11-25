@@ -10,9 +10,11 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { join } from "node:path"
+import { redactUrls } from "./redact.ts"
 import type { GitSource, RepoLookup, Warning } from "./types.ts"
 
 export interface RepoCacheOptions {
@@ -20,8 +22,10 @@ export interface RepoCacheOptions {
   root: string
   /** Timeout for one git command, default 120_000. */
   timeoutMs?: number
-  /** A lock older than this is stale, default 10 minutes. */
+  /** A lock whose mtime is older than this is stale, default 2 minutes. */
   lockStaleMs?: number
+  /** Refresh the lock's mtime this often while held, default 30 seconds. */
+  lockHeartbeatMs?: number
   /** Injectable clock for tests, default Date.now. */
   now?: () => number
 }
@@ -45,7 +49,15 @@ const GLOBAL_GIT_ARGS = [
 ]
 
 const DEFAULT_TIMEOUT_MS = 120_000
-const DEFAULT_LOCK_STALE_MS = 10 * 60_000
+const DEFAULT_LOCK_STALE_MS = 2 * 60_000
+const DEFAULT_LOCK_HEARTBEAT_MS = 30_000
+/** Wait a little past `lockStaleMs` so a dead holder's lock can expire and be taken over. */
+const LOCK_WAIT_MARGIN_MS = 1_000
+
+/** A decimal SHA (abbreviated or full). */
+const SHA_RE = /^[0-9a-fA-F]{7,64}$/
+/** A branch or tag name that cannot be mistaken for a git option or revision syntax. */
+const REF_RE = /^[A-Za-z0-9._/-]+$/
 
 interface RepoState {
   url: string
@@ -79,9 +91,24 @@ export function repoKey(source: GitSource): string {
     .slice(0, 16)
 }
 
-/** Remove `user:password@` (or any userinfo) from URLs in a message. */
-function redactUrls(text: string): string {
-  return text.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/@\s]+)@/g, "$1")
+/**
+ * Reject a source whose sha or ref could be read as a git option. The resolver
+ * validates them too, but the git layer must not depend on that.
+ */
+function invalidSource(source: GitSource): string | undefined {
+  if (source.sha !== undefined && source.sha !== "" && !SHA_RE.test(source.sha)) {
+    return "invalid sha: expected 7 to 64 hexadecimal characters"
+  }
+  if (source.ref !== undefined) {
+    if (
+      !REF_RE.test(source.ref) ||
+      source.ref.startsWith("-") ||
+      source.ref.includes("..")
+    ) {
+      return "invalid ref: expected letters, digits, '.', '_' or '/', without '..' and not starting with '-'"
+    }
+  }
+  return undefined
 }
 
 function cleanMessage(text: string): string {
@@ -113,6 +140,7 @@ export function createRepoCache(options: RepoCacheOptions): {
   const root = options.root
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const lockStaleMs = options.lockStaleMs ?? DEFAULT_LOCK_STALE_MS
+  const lockHeartbeatMs = options.lockHeartbeatMs ?? DEFAULT_LOCK_HEARTBEAT_MS
   const now = options.now ?? Date.now
 
   const reposDir = join(root, "repos")
@@ -121,9 +149,9 @@ export function createRepoCache(options: RepoCacheOptions): {
   /** Same-process coalescing: one promise per repo key. */
   const inflight = new Map<string, Promise<SyncResult>>()
 
-  // Cap how long we wait for another process. A genuinely dead lock becomes stale
-  // after lockStaleMs; a fresh one should finish well within the git timeout.
-  const lockWaitMs = Math.min(timeoutMs, Math.max(2_000, lockStaleMs * 2))
+  // Wait past `lockStaleMs` so a dead holder's lock can be detected and taken
+  // over. A live holder refreshes its mtime, so it is never considered stale.
+  const lockWaitMs = lockStaleMs + LOCK_WAIT_MARGIN_MS
 
   function repoPath(key: string): string {
     return join(reposDir, key)
@@ -257,8 +285,8 @@ export function createRepoCache(options: RepoCacheOptions): {
 
     let firstError = ""
     try {
-      await runGit(["fetch", "--depth", "1", "origin", sha], repo)
-      await runGit(["checkout", "--detach", "--force", sha], repo)
+      await runGit(["fetch", "--depth", "1", "--end-of-options", "origin", sha], repo)
+      await runGit(["checkout", "--detach", "--force", "--end-of-options", sha], repo)
       return { ok: true }
     } catch (error) {
       firstError = errorDetail(error)
@@ -268,16 +296,16 @@ export function createRepoCache(options: RepoCacheOptions): {
     // history (a shallow clone has to be unshallowed first), then check out locally.
     try {
       try {
-        const args = ["fetch", "--unshallow", "origin"]
+        const args = ["fetch", "--unshallow", "--end-of-options", "origin"]
         if (source.ref !== undefined) args.push(source.ref)
         await runGit(args, repo)
       } catch {
         // Already complete, or unshallow unsupported: plain fetch.
-        const args = ["fetch", "origin"]
+        const args = ["fetch", "--end-of-options", "origin"]
         if (source.ref !== undefined) args.push(source.ref)
         await runGit(args, repo)
       }
-      await runGit(["checkout", "--detach", "--force", sha], repo)
+      await runGit(["checkout", "--detach", "--force", "--end-of-options", sha], repo)
       return { ok: true }
     } catch (error) {
       const secondError = errorDetail(error)
@@ -285,10 +313,29 @@ export function createRepoCache(options: RepoCacheOptions): {
     }
   }
 
+  /** Keep a live lock's mtime fresh so other processes never mistake it for stale. */
+  function startHeartbeat(path: string, token: string): () => void {
+    const timer = setInterval(() => {
+      try {
+        // A stale-lock takeover may now own this path; stop touching it.
+        if (readFileSync(join(path, "owner"), "utf8") !== token) {
+          clearInterval(timer)
+          return
+        }
+        const at = new Date(now())
+        utimesSync(path, at, at)
+      } catch {
+        clearInterval(timer)
+      }
+    }, lockHeartbeatMs)
+    timer.unref()
+    return () => clearInterval(timer)
+  }
+
   async function acquireLock(key: string): Promise<{ release: () => void } | undefined> {
     mkdirSync(reposDir, { recursive: true })
     const path = lockPath(key)
-    const deadline = Date.now() + lockWaitMs
+    const deadline = now() + lockWaitMs
     let delay = 25
 
     for (;;) {
@@ -313,8 +360,10 @@ export function createRepoCache(options: RepoCacheOptions): {
           }
           throw error
         }
+        const stopHeartbeat = startHeartbeat(path, token)
         return {
           release: () => {
+            stopHeartbeat()
             try {
               // Do not remove a lock that a stale-lock takeover now owns.
               if (readFileSync(join(path, "owner"), "utf8") !== token) return
@@ -344,6 +393,8 @@ export function createRepoCache(options: RepoCacheOptions): {
 
       if (now() - mtimeMs > lockStaleMs) {
         try {
+          // The holder may have refreshed it just after our stat; re-check.
+          if (now() - statSync(path).mtimeMs <= lockStaleMs) continue
           rmSync(path, { recursive: true, force: true })
           continue
         } catch {
@@ -352,7 +403,7 @@ export function createRepoCache(options: RepoCacheOptions): {
         }
       }
 
-      if (Date.now() >= deadline) return undefined
+      if (now() >= deadline) return undefined
       await sleep(delay)
       delay = Math.min(delay * 2, 250)
     }
@@ -436,10 +487,13 @@ export function createRepoCache(options: RepoCacheOptions): {
 
     try {
       await runGit(
-        ["fetch", "--depth", "1", "origin", source.ref ?? "HEAD"],
+        ["fetch", "--depth", "1", "--end-of-options", "origin", source.ref ?? "HEAD"],
         dest,
       )
-      await runGit(["checkout", "--detach", "--force", "FETCH_HEAD"], dest)
+      await runGit(
+        ["checkout", "--detach", "--force", "--end-of-options", "FETCH_HEAD"],
+        dest,
+      )
     } catch (error) {
       return {
         path: dest,
@@ -584,6 +638,14 @@ export function createRepoCache(options: RepoCacheOptions): {
     source: GitSource,
     opts: { maxAgeHours: number; force?: boolean },
   ): Promise<SyncResult> {
+    const invalid = invalidSource(source)
+    if (invalid !== undefined) {
+      return Promise.resolve({
+        changed: false,
+        warning: warningFor(source, invalid),
+      })
+    }
+
     const key = repoKey(source)
     const running = inflight.get(key)
     if (running !== undefined) return running
