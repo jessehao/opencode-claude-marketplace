@@ -1,6 +1,6 @@
 # Design: Claude Code marketplaces for OpenCode
 
-Status: draft for phase 1. Items marked **[spike]** wait on the API spike in `spike/`.
+Status: phase 1 design. API facts come from the spike in `spike/` (OpenCode 2.4.1) unless a document is cited.
 
 ## Goal
 
@@ -10,7 +10,8 @@ read from or synced with Claude Code's install state (`~/.claude`), because each
 different set of plugins.
 
 The package must stand on its own so it can later be published for the community: no assumptions
-about any particular marketplace, company, or user; no dependency on other local tools besides `git`.
+about any particular marketplace, company or user; no runtime dependencies; no local tools besides
+`git`.
 
 ## Phases
 
@@ -18,13 +19,13 @@ about any particular marketplace, company, or user; no dependency on other local
 | --- | --- |
 | 1 | Marketplaces (clone, update), plugin enable/disable, **skills**, **MCP servers** |
 | 2 | Hooks (`PreToolUse`, `PostToolUse`, `SessionStart`) through an adapter to OpenCode's plugin hooks |
-| later | Commands, agents, LSP servers, `npm` / `archive` / `command` sources, `dependencies`, `userConfig`, a TUI view |
+| later | Commands, agents, LSP servers, `npm` / `archive` sources, `dependencies`, `userConfig`, a TUI view |
 
 Phase 1 ignores the components it does not support and logs one warning per plugin naming them.
 
 ## Configuration
 
-Everything lives in the plugin's `options` in `opencode.json(c)`:
+Everything lives in the plugin's `options` in `opencode.json(c)` (read as `ctx.options`):
 
 ```jsonc
 {
@@ -39,7 +40,8 @@ Everything lives in the plugin's `options` in `opencode.json(c)`:
         },
         "plugins": {
           "writing@my-market": true,
-          "deploy@other": false
+          "deploy@other": { "enabled": true, "mcp": false },
+          "legacy@other": false
         },
         "updateIntervalHours": 24
       }
@@ -48,125 +50,190 @@ Everything lives in the plugin's `options` in `opencode.json(c)`:
 }
 ```
 
-- `marketplaces.<name>.source`: `github:owner/repo`, a git URL (https or ssh), or an absolute local
-  directory (used in place, never cloned or pulled). Optional `ref` (branch or tag) for git sources.
-- `plugins`: keys are `<plugin>@<marketplace>`. A plugin loads only when its value is `true`; absent
-  means off. (Claude Code's `defaultEnabled` is ignored: listing a plugin is the install step.)
-- Names: marketplace and plugin names must match `^[a-z0-9][a-z0-9._-]*$` (case-insensitive);
-  others are rejected with a warning. This also keeps them safe as path segments.
+- `marketplaces.<name>.source`: `github:owner/repo`, a git URL (`https://`, `ssh://`, `git@host:path`,
+  `file://`), or an absolute local directory (used in place: never cloned, fetched or written).
+  Optional `ref` (branch or tag) for git sources.
+- `plugins`: keys are `<plugin>@<marketplace>`, using the marketplace **entry** name. A plugin loads
+  only when the value is `true` or `{ "enabled": true }`; absent means off. Claude Code's
+  `defaultEnabled` is ignored: listing a plugin is the install step.
+- `mcp: false` on a plugin registers its skills but not its MCP servers. MCP servers are on by
+  default for an enabled plugin, as in Claude Code and Codex: enabling a plugin is the trust decision.
+- `updateIntervalHours` (default 24, minimum 1; `0` = never fetch automatically).
+- Names: marketplace and plugin names must match `^[a-z0-9][a-z0-9._-]{0,63}$` (case-insensitive).
+  Invalid entries are skipped with a warning. Two marketplaces with the same source are allowed and
+  share one clone.
 
 ## Storage
 
-Clones live in a directory owned by this plugin, never inside the user's config or Claude's:
-`<data dir>/marketplaces/<marketplace>/` and, for plugins whose source is outside the marketplace
-repo, `<data dir>/sources/<marketplace>/<plugin>/`. **[spike]** which base directory OpenCode gives a
-plugin; fallback `${XDG_DATA_HOME:-~/.local/share}/opencode-claude-marketplace`.
+All state lives under `<base>/opencode-claude-marketplace/`, where `<base>` is `$XDG_DATA_HOME` or
+`~/.local/share`. OpenCode gives plugins no data directory (spike: `ctx` has only `options`,
+`location`, `storage` for JSON and the domain clients). `ctx.reference.transform` could clone git
+repos, but references are exposed to the model as context, so it is not used.
 
-A small state file in the same directory records, per clone, the source URL, ref, last fetch time
-and resolved commit.
+```
+repos/<sha256(normalized url)[0..16]>/        one shallow clone per distinct git URL (+ ref)
+repos/<...>.lock/                             cross-process lock (mkdir-based)
+plugin-data/<marketplace>--<plugin>/          ${CLAUDE_PLUGIN_DATA}, created on first use
+state.json                                    per repo: url, ref, resolved commit, last fetch time
+```
+
+Clones are keyed by URL, not by marketplace name, so renaming a marketplace keeps its cache, a flat
+marketplace whose entries all point at `./skills` uses one clone, and two marketplaces pointing at
+the same repo share it.
+
+## Git
+
+- Runs `git` with `execFile` and an argument array, never a shell, with `GIT_TERMINAL_PROMPT=0`,
+  `GIT_ASKPASS=` unset, and `-c core.hooksPath=/dev/null -c protocol.ext.allow=never`.
+  Credentials are the user's own (credential helpers, ssh-agent).
+- Clone: `clone --depth 1 --single-branch --no-recurse-submodules [--branch <ref>]` into a temporary
+  sibling directory, then rename into place, so a crash never leaves a half clone. Submodules are not
+  fetched in phase 1 (documented gap).
+- `sha` pins in a source: `fetch --depth 1 origin <sha>` and check it out detached.
+- Update: `fetch --depth 1 origin <ref or HEAD>` then `checkout --detach FETCH_HEAD`. Clones are a
+  read-only cache, so they simply follow the remote (force pushes included), as Claude Code does.
+- Locking: an in-process promise map per repo key (one OpenCode server can load the plugin for several
+  locations) plus a `mkdir` lock directory across processes (the background service and a
+  `--standalone` run may start together). A lock older than 10 minutes is treated as stale.
+- Every failure (no git, auth, network, timeout 120 s) is a warning naming the marketplace or plugin;
+  the previous clone stays in use. URLs in messages have any `user:password@` part removed.
 
 ## Startup and updates
 
-1. `setup` reads options, validates them, and loads whatever clones already exist. Startup never
-   waits on the network.
-2. Missing clones are cloned in the background; clones older than `updateIntervalHours` are fetched
-   and fast-forwarded in the background. After any change the plugin re-registers and calls the
-   skill and MCP `reload()`.
-3. git runs non-interactively (`GIT_TERMINAL_PROMPT=0`, `execFile` with an argument array, no shell),
-   using the user's own git credentials. A failed clone or fetch logs a warning and keeps the
-   previous state; it never crashes OpenCode.
-4. A clone whose remote URL no longer matches the configured source is re-cloned (never silently
-   reused).
+1. `setup` validates options and builds a **snapshot** from the clones already on disk: all file
+   reads happen here, before any registration.
+2. It registers the snapshot with `ctx.skill.transform` and `ctx.mcp.transform`. Transform callbacks
+   are synchronous, cheap and free of side effects: OpenCode replays them on every reload, so they
+   only copy from the captured snapshot.
+3. In the background it clones what is missing and fetches clones older than `updateIntervalHours`.
+   When any clone changed it rebuilds the snapshot, swaps it in, and calls `ctx.skill.reload()` and
+   `ctx.mcp.reload()`. Startup never waits on the network.
 
 ## Resolving a plugin
 
-From `<marketplace>/.claude-plugin/marketplace.json`, find the entry by `name`, then its root:
+From `<marketplace root>/.claude-plugin/marketplace.json`, find the entry by `name`, then its root:
 
 | `source` | Root |
 | --- | --- |
-| `"./relative/path"` | that directory inside the marketplace clone |
+| `"./relative/path"` | that directory inside the marketplace |
 | `{ source: "github", repo, ref?, sha? }` | clone of `https://github.com/<repo>.git` |
 | `{ source: "url", url, ref?, sha? }` | clone of `url` |
 | `{ source: "git-subdir", url, path, ref?, sha? }` | `path` inside a clone of `url` (`url` may be `owner/repo`) |
-| `npm`, `archive`, `command` | unsupported in phase 1: warning, plugin skipped |
+| `npm`, `archive` | unsupported in phase 1: warning, plugin skipped |
+| `command` | refused (it would run a command from the marketplace on every load): warning, plugin skipped |
 
-Every resolved path must stay inside its clone (reject `..`, absolute paths and symlinks that escape).
-`sha` pins win over `ref`.
+Every path is resolved with `realpath` and must stay inside its clone or local root; `..`, absolute
+paths and symlinks that escape are rejected.
 
-The manifest is `<root>/.claude-plugin/plugin.json` when present. Entry and manifest combine the way
-Claude Code documents it (see "Marketplace entries and the manifest" in the Claude Code plugins
-reference):
+The manifest is `<root>/.claude-plugin/plugin.json` when present. Entry and manifest combine as the
+Claude Code plugins reference ("Marketplace entries and the manifest") specifies:
 
-- no `plugin.json`: the entry is the manifest;
-- `plugin.json` and `strict` unset/true: entry `skills` are appended to the manifest's;
-- `plugin.json` and `strict: false` with component keys in the entry: conflict, plugin skipped
-  with a warning.
+- no `plugin.json`: the entry is the manifest, whatever `strict` says;
+- `plugin.json` with `strict` unset or `true`: entry `skills` are appended to the manifest's, entry
+  `mcpServers` merge after the manifest's;
+- `plugin.json` with `strict: false` and component keys in the entry: conflict, plugin skipped.
+
+The namespace used for skill IDs and MCP names is the manifest `name` when present, else the entry
+name. When they differ, a warning says so (the config key still uses the entry name).
+
+A plugin that the config enables but the marketplace no longer lists: warning, nothing registered,
+clone kept.
 
 ## Skills
 
 Skill directories for a plugin, in order:
 
-1. `<root>/skills/*/` (default location), except when the entry's source is the marketplace root and
-   the entry lists `skills`: then only the listed ones;
-2. manifest `skills` paths (they add to the default);
-3. entry `skills` paths (appended as above).
+1. `<root>/skills/*/` (the default location). Exception, as in Claude Code: when the entry's source is
+   the marketplace root and the entry lists `skills`, only the listed ones load.
+2. Manifest `skills` paths (they add to the default).
+3. Entry `skills` paths (appended as above).
 
-A path is a skill if it contains `SKILL.md`; a path without `SKILL.md` is scanned one level down.
+A listed path that contains `SKILL.md` is one skill; otherwise its direct subdirectories that contain
+`SKILL.md` are. Duplicates (same real path) are registered once.
 
-Registration via `ctx.skill.transform`:
+Registration (`Skill.Info`: required `id`, `name`, `path`, `content`; optional `description`,
+`autoinvoke`):
 
-- **ID**: `<plugin>:<skill-dir-name>`, matching Claude Code's namespacing by plugin name.
-  **[spike]** whether `:` is allowed in IDs; fallback `<plugin>-<skill>`.
-- **name / description**: from `SKILL.md` frontmatter; description is required (no description →
-  not advertised, matching OpenCode's own rule).
-- **content**: the `SKILL.md` body with `${CLAUDE_PLUGIN_ROOT}` replaced by the plugin root and
-  `${CLAUDE_PLUGIN_DATA}` by the plugin's data dir. Claude Code substitutes these inline in skill
-  content; OpenCode does not, so without this step skill instructions that call bundled scripts break.
-- **path**: the real `SKILL.md` path, so the model can read the skill's `references/` and `scripts/`.
-  **[spike]** whether OpenCode exposes the skill directory to the model.
-- `disable-model-invocation: true` in frontmatter → `autoinvoke = false`.
+- **id**: `<namespace>-<skill directory name>`, lowercased. OpenCode's portable ID form is lowercase
+  kebab-case (its own nested skills take the leaf name, not a path), and its `@id` mentions are built
+  for that form; `:` and `/` work at runtime but are outside the documented form. When two enabled
+  plugins provide the same real `SKILL.md`, the first plugin in config order keeps it and the others
+  log an info line.
+- **name / description**: from the `SKILL.md` frontmatter, parsed with `Bun.YAML` (OpenCode runs on
+  Bun). No description → registered but not advertised (OpenCode's own rule).
+- **content**: required, because OpenCode does not read `path` for plugin-registered skills. It is
+  the `SKILL.md` body without frontmatter, with `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}`
+  replaced by absolute paths (Claude Code substitutes these in skill content; OpenCode does not).
+- **path**: the real path of `SKILL.md`. OpenCode gives the model its directory as the base directory
+  and lists up to 10 supporting files, so `references/` and `scripts/` keep working.
+- `disable-model-invocation: true` → `autoinvoke: false`.
 
 ## MCP servers
 
-Sources, merged in this order (later names replace earlier ones, as in Claude Code): `<root>/.mcp.json`
-(either `{ "mcpServers": { ... } }` or a bare map), then manifest `mcpServers` (a `.json` path, an
-inline map, or an array of both). `.mcpb` / `.dxt` bundles are unsupported in phase 1.
+Sources, merged in this order with later names replacing earlier ones (as in Claude Code):
+`<root>/.mcp.json` (either `{ "mcpServers": { ... } }` or a bare map), then manifest `mcpServers`,
+then entry `mcpServers` (each a `.json` path, an inline map, or an array of both). `.mcpb` / `.dxt`
+bundles are unsupported in phase 1.
 
-Translation:
-
-| Claude Code | OpenCode |
+| Claude Code | OpenCode (`Mcp` config) |
 | --- | --- |
-| `{ command, args, env, cwd? }` (stdio, no `type` or `type: "stdio"`) | `{ type: "local", command: [command, ...args], environment: env, cwd? }` |
-| `{ type: "http", url, headers }` | `{ type: "remote", url, headers }` |
-| `{ type: "sse" \| "ws", ... }` | unsupported: warning |
+| `{ command, args?, env?, cwd? }`, `type` absent or `"stdio"` | `{ type: "local", command: [command, ...args], environment: env, cwd }` |
+| `{ type: "http", url, headers? }` | `{ type: "remote", url, headers }` |
+| `{ type: "sse" \| "ws", ... }` | unsupported: warning, server skipped |
 
-- `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}` are substituted in `command`, `args`, `env`,
-  `url`, `headers`; both are also exported in the server's environment, as Claude Code does.
-- `${VAR}` and `${VAR:-default}` references to the user's environment are resolved from
-  `process.env` at registration time and are not written anywhere.
-- Server name: `<plugin>_<server>` to avoid clashing with the user's own servers.
-  **[spike]** allowed characters.
-- Registration is runtime-only via `ctx.mcp.transform`; the user's `opencode.json` is never edited.
+- `${CLAUDE_PLUGIN_ROOT}`, `${CLAUDE_PLUGIN_DATA}` and `${CLAUDE_PROJECT_DIR}` (from
+  `ctx.location.directory`) are substituted in `command`, `args`, `env`, `cwd`, `url` and `headers`;
+  for local servers all three are also added to `environment`, as Claude Code exports them.
+- `${VAR}` and `${VAR:-default}` are resolved from `process.env` at snapshot time and never written to
+  disk. A variable that is unset and has no default skips that server with a warning.
+- `${user_config.KEY}` cannot be resolved (no `userConfig` in phase 1): the server is skipped with a
+  warning that names the key.
+- `command` is used as one executable; it is never split or passed to a shell.
+- Name: `<namespace>-<server>`, so plugin servers cannot replace the user's own. Registration is
+  runtime-only; the user's `opencode.json` is never edited (spike: file hash unchanged).
 
 ## Safety
 
 Enabling a plugin runs code from its repository with the user's permissions (MCP commands now, hooks
-later) — the same trust model as Claude Code. The README states this plainly. The plugin itself:
-never runs a shell, validates names and paths, never reads `~/.claude`, sends no telemetry, and
-writes only to its data directory.
+later), the same trust model as Claude Code. The README states this plainly. The plugin itself never
+runs a shell, never runs repository hooks, validates names and paths, never reads `~/.claude`, sends no
+telemetry, and writes only under its own data directory.
 
 ## Errors and visibility
 
-All problems are warnings in OpenCode's log with the plugin id, the marketplace and the reason;
-nothing throws out of `setup`. **[spike]** the logging API. A user-facing listing (installed,
-enabled, warnings) is a later-phase TUI command.
+Problems are logged with `console.warn("[claude-marketplace] ...")`, which lands in OpenCode's server
+log; nothing throws out of `setup` or a transform. A user-facing listing (installed, enabled,
+warnings) is a later-phase TUI command.
+
+## Code layout
+
+`@opencode/plugin` is provided by the OpenCode host at runtime (spike: the host rejects a plugin's own
+copy), so it is a dev dependency used for types only. Tests run with `bun test`.
+
+| Module | Responsibility | Depends on |
+| --- | --- | --- |
+| `src/config.ts` | Validate `ctx.options` into `Config`; collect warnings | — |
+| `src/paths.ts` | `realpath` containment checks, data directory | — |
+| `src/git.ts` | Repo cache: key from URL + ref, clone, fetch, sha pin, locks, `state.json` | `paths` |
+| `src/marketplace.ts` | Read `marketplace.json`, find entries, describe each plugin's source | `paths` |
+| `src/resolve.ts` | Entry + manifest merge, skill directories, MCP config sources | `paths`, `marketplace` |
+| `src/skills.ts` | Frontmatter, substitution, `Skill.Info` records, IDs, dedupe | `resolve` |
+| `src/mcp.ts` | Translation, variable resolution, names | `resolve` |
+| `src/snapshot.ts` | Build the full snapshot from config + clones on disk (pure IO, no git) | all above except `git` |
+| `src/index.ts` | `Plugin.define`: snapshot, transforms, background updates, reloads | all |
 
 ## Testing
 
-- Unit tests (`node --test`, TypeScript run directly by Node 24): marketplace parsing, every source
-  shape, entry/manifest merging including `strict`, skill discovery, `${...}` substitution, MCP
-  translation, name and path validation.
-- Integration tests: fixture marketplaces built as local git repos in a temp dir (no network); clone,
-  update (fast-forward), re-clone on URL change, offline start with existing clones, failed clone.
-- Acceptance (manual, real network): an isolated OpenCode (`XDG_*` pointing at a temp dir) with two
-  real marketplaces, checked through OpenCode's own listing of skills and MCP servers.
+- Unit (`bun test`, fixture directories, no git): config validation; every source shape; entry and
+  manifest merging including `strict` and the marketplace-root rule; skill discovery and dedupe;
+  frontmatter; `${...}` substitution; MCP translation and skipped cases; name, path and symlink
+  escapes; malformed JSON.
+- Integration (`bun test`, local bare repos over `file://`, no network): clone, update, sha pin,
+  URL change, offline start with existing clones, failed clone keeps the old one, two concurrent
+  clones of one repo, stale lock.
+- End to end (`scripts/e2e.sh`, adapted from `spike/run.sh`): an isolated OpenCode (`XDG_*` in a temp
+  dir, `opencode serve` + `OPENCODE_PASSWORD`, polling) loading this plugin with a fixture
+  marketplace served over `file://`; asserts the skills and MCP servers that `opencode api skill.list`
+  and `opencode mcp list` report, that a disabled plugin contributes nothing, and that `opencode.json`
+  is unchanged.
+- Acceptance (manual, real network): the same harness with two real marketplaces.
