@@ -1,0 +1,9 @@
+{
+  "name": "opencode-claude-marketplace",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@opencode/plugin": "2.4.0"
+  }
+}
