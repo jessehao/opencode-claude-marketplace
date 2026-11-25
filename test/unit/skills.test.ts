@@ -121,13 +121,15 @@ describe("collectSkills", () => {
       pluginData: "/d",
     })
     expect(skills.map((s) => s.id)).toEqual(["p-foo-bar"])
+    // Skill paths are real paths; the temp dir itself may sit behind a symlink (macOS /tmp).
+    const real = realpathSync(temp)
     // The directory name that sorts first wins, whatever the scan order was.
-    expect(skills[0]?.path).toBe(path.join(temp, "Foo_Bar", "SKILL.md"))
+    expect(skills[0]?.path).toBe(path.join(real, "Foo_Bar", "SKILL.md"))
     expect(warnings.length).toBe(2)
     const messages = warnings.map((w) => w.message).join("\n")
     // Each dropped SKILL.md is named, together with the conflicting ID.
-    expect(messages).toContain(path.join(temp, "foo-bar", "SKILL.md"))
-    expect(messages).toContain(path.join(temp, "foo bar", "SKILL.md"))
+    expect(messages).toContain(path.join(real, "foo-bar", "SKILL.md"))
+    expect(messages).toContain(path.join(real, "foo bar", "SKILL.md"))
     expect(warnings.every((w) => w.message.includes('"p-foo-bar"'))).toBe(true)
   })
 
