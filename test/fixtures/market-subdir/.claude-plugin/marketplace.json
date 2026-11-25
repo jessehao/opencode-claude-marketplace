@@ -1,0 +1,24 @@
+{
+  "name": "subdir-market",
+  "owner": { "name": "Fixture" },
+  "plugins": [
+    { "name": "writer", "source": "./plugins/writer" },
+    { "name": "renamed", "source": "./plugins/renamed" },
+    { "name": "ghost", "source": "./plugins/ghost" },
+    {
+      "name": "remotegit",
+      "source": { "source": "github", "repo": "acme/remote-plugin", "ref": "v2" }
+    },
+    {
+      "name": "subdirplugin",
+      "source": { "source": "git-subdir", "url": "acme/monorepo", "path": "tools/sub-plugin", "sha": "1234567890abcdef1234567890abcdef12345678" }
+    },
+    {
+      "name": "urlplugin",
+      "source": { "source": "url", "url": "https://git.example.com/team/url-plugin.git", "ref": "main" }
+    },
+    { "name": "npmpkg", "source": { "source": "npm", "package": "@acme/pkg" } },
+    { "name": "zipplugin", "source": { "source": "archive", "url": "https://example.com/plugin.zip" } },
+    { "name": "cmdplugin", "source": { "source": "command", "command": "generate-plugin-dir" } }
+  ]
+}
