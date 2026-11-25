@@ -1,0 +1,10 @@
+{
+  "name": "flat-market",
+  "owner": { "name": "Fixture" },
+  "plugins": [
+    { "name": "one", "source": "./skills", "strict": false, "skills": ["./alpha"] },
+    { "name": "two", "source": "./skills", "strict": false, "skills": ["./beta", "./alpha"] },
+    { "name": "rootplugin", "source": ".", "strict": false, "skills": ["./skills/alpha", "./skills/gamma"] },
+    { "name": "whole", "source": ".", "strict": false, "skills": ["."] }
+  ]
+}
