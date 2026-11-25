@@ -89,6 +89,13 @@ export interface Snapshot {
   skills: SkillRecord[]
   /** Keyed by the OpenCode server name `<namespace>-<server>`. */
   mcp: Record<string, McpRecord>
+  /** The enabled plugin (`<plugin>@<marketplace>` config key) each server in `mcp` came from. */
+  mcpOwners: Record<string, string>
+  /**
+   * Config keys of the enabled plugins that were resolved this time: their marketplace and source
+   * were on disk and they were not skipped. A plugin still waiting for a clone is not listed.
+   */
+  loaded: string[]
   warnings: Warning[]
   /** Git sources the config needs that are not on disk yet (marketplaces and external plugin sources). */
   missing: GitSource[]

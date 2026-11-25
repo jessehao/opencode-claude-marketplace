@@ -164,7 +164,8 @@ export function buildSnapshot(config: Config, env: SnapshotEnv): Snapshot {
     }
   }
 
-  return { skills, mcp, warnings, missing }
+  // TODO(fix-core): fill mcpOwners and loaded.
+  return { skills, mcp, mcpOwners: {}, loaded: [], warnings, missing }
 }
 
 function loadMarketplace(
