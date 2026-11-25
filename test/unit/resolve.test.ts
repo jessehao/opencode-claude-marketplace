@@ -55,6 +55,44 @@ describe("resolvePlugin", () => {
     expect(plugin?.namespace).toBe("my-ns")
   })
 
+  test("a manifest name that normalizes to empty falls back to the entry name", () => {
+    // The review's repro: plugin.json names a plugin in non-ASCII only, so
+    // kebab() returns "" and IDs/MCP names would lose their prefix.
+    const dir = tempDir()
+    mkdirSync(path.join(dir, ".claude-plugin"))
+    mkdirSync(path.join(dir, "p", ".claude-plugin"), { recursive: true })
+    writeFileSync(path.join(dir, "p", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "写作助手" }))
+    writeFileSync(
+      path.join(dir, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({ plugins: [{ name: "writer", source: "./p" }] }),
+    )
+    const pluginRoot = resolveInside(dir, "p")
+    if (pluginRoot === undefined) throw new Error("fixture broken")
+    const { plugin, warnings } = entryAt(dir, "writer", pluginRoot)
+    expect(plugin?.namespace).toBe("writer")
+    expect(warnings.some((w) => w.message.includes("differs from"))).toBe(true)
+  })
+
+  test("an override that normalizes to empty falls back to the manifest name", () => {
+    const pluginRoot = resolveInside(subRoot, "plugins/renamed")
+    if (pluginRoot === undefined) throw new Error("fixture broken")
+    const { plugin } = entryAt(subRoot, "renamed", pluginRoot, { namespaceOverride: "写作助手" })
+    expect(plugin?.namespace).toBe("actual-name")
+  })
+
+  test("no candidate normalizes to a namespace: the plugin is skipped with a warning", () => {
+    const dir = tempDir()
+    mkdirSync(path.join(dir, ".claude-plugin"))
+    writeFileSync(
+      path.join(dir, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({ plugins: [{ name: "写作助手", source: "." }] }),
+    )
+    const { plugin, warnings } = entryAt(dir, "写作助手", realpathSync(dir), { sourceIsMarketplaceRoot: true })
+    expect(plugin).toBeUndefined()
+    expect(warnings.length).toBe(1)
+    expect(warnings[0]?.message).toContain("no usable namespace")
+  })
+
   test("flat entry without plugin.json: the entry is the manifest, skills add to the default", () => {
     const pluginRoot = resolveInside(flatRoot, "skills")
     if (pluginRoot === undefined) throw new Error("fixture broken")

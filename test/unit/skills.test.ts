@@ -105,6 +105,32 @@ describe("collectSkills", () => {
     expect(skills.map((s) => s.id)).toEqual(["writer-word-count"])
   })
 
+  test("skill directories that fold onto one ID keep one, with warnings for the rest", () => {
+    // `Foo_Bar`, `foo-bar` and `foo bar` all normalize to `p-foo-bar`;
+    // a later registration would silently replace the earlier one.
+    const temp = tempDir()
+    for (const name of ["foo-bar", "foo bar", "Foo_Bar"]) {
+      mkdirSync(path.join(temp, name), { recursive: true })
+      writeFileSync(path.join(temp, name, "SKILL.md"), `---\nname: ${name}\ndescription: x\n---\nBody of ${name}\n`)
+    }
+    const { skills, warnings } = collectSkills({
+      scope: "plugin:p@m",
+      namespace: "p",
+      skillDirs: [temp],
+      pluginRoot: temp,
+      pluginData: "/d",
+    })
+    expect(skills.map((s) => s.id)).toEqual(["p-foo-bar"])
+    // The directory name that sorts first wins, whatever the scan order was.
+    expect(skills[0]?.path).toBe(path.join(temp, "Foo_Bar", "SKILL.md"))
+    expect(warnings.length).toBe(2)
+    const messages = warnings.map((w) => w.message).join("\n")
+    // Each dropped SKILL.md is named, together with the conflicting ID.
+    expect(messages).toContain(path.join(temp, "foo-bar", "SKILL.md"))
+    expect(messages).toContain(path.join(temp, "foo bar", "SKILL.md"))
+    expect(warnings.every((w) => w.message.includes('"p-foo-bar"'))).toBe(true)
+  })
+
   test("a skill directory that is a symlink out of the plugin root is rejected with a warning", () => {
     const pluginRoot = tempDir()
     const outside = tempDir()

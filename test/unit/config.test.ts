@@ -129,6 +129,49 @@ describe("parseConfig", () => {
     expect(warnings.some((w) => w.message.includes("no effect on a local source"))).toBe(true)
   })
 
+  test("an invalid ref is refused and the marketplace is skipped", () => {
+    // The ref reaches git as an argument, so an option-looking value is a
+    // command injection attempt, not a branch name.
+    const evil = `--upload-pack=${"rm -rf /".repeat(10)}`
+    const { config, warnings } = parseConfig({
+      marketplaces: {
+        evil: { source: "github:o/r", ref: evil },
+        dash: { source: "github:o/r", ref: "-oBranch" },
+        dots: { source: "github:o/r", ref: "a..b" },
+        leadslash: { source: "github:o/r", ref: "/main" },
+        trailslash: { source: "github:o/r", ref: "main/" },
+        ok: { source: "github:o/r", ref: "release/1.2" },
+      },
+    })
+    expect(config.marketplaces.map((m) => m.name)).toEqual(["ok"])
+    expect(warnings.length).toBe(5)
+    for (const warning of warnings) expect(warning.message).toContain('invalid "ref"')
+    // The suspicious value is clipped to 40 characters, never echoed whole.
+    const evilWarning = warnings.find((w) => w.message.includes("upload-pack"))
+    expect(evilWarning?.message).toContain(evil.slice(0, 40) + "...")
+    expect(evilWarning?.message).not.toContain(evil.slice(0, 41))
+  })
+
+  test("a namespace override that normalizes to empty is ignored with a warning", () => {
+    const { config, warnings } = parseConfig({
+      plugins: { "a@m": { enabled: true, namespace: "写作助手" } },
+    })
+    // Dropped here, so resolve falls back to the manifest/entry name.
+    expect(config.plugins).toEqual([{ key: "a@m", plugin: "a", marketplace: "m", mcp: true }])
+    expect(warnings.length).toBe(1)
+    expect(warnings[0]?.message).toContain("normalizes to an empty namespace")
+  })
+
+  test("credentials in a source are never echoed in warnings", () => {
+    const { config, warnings } = parseConfig({
+      marketplaces: { m: { source: "https://user:supersecret@example.com/repo.git broken" } },
+    })
+    expect(config.marketplaces).toEqual([])
+    expect(warnings.length).toBe(1)
+    expect(warnings[0]?.message).not.toContain("supersecret")
+    expect(warnings[0]?.message).toContain("https://example.com/repo.git")
+  })
+
   test("plugin object forms: enabled, mcp, namespace", () => {
     const { config, warnings } = parseConfig({
       plugins: {

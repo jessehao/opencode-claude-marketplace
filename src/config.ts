@@ -3,6 +3,8 @@
 
 import os from "node:os"
 import path from "node:path"
+import { clipValue, isValidRef, kebab } from "./paths"
+import { redactUrls } from "./redact"
 import type { Config, GitSource, LocalSource, MarketplaceConfig, PluginToggle, Warning } from "./types"
 
 /** Marketplace and plugin names: `^[a-z0-9][a-z0-9._-]{0,63}$`, case-insensitive. */
@@ -43,7 +45,9 @@ function githubRepoUrl(repo: string): string | undefined {
  */
 export function parseConfig(options: unknown): { config: Config; warnings: Warning[] } {
   const warnings: Warning[] = []
-  const warn = (message: string) => warnings.push({ scope: "config", message })
+  // Credentials must never reach a log line: every warning that may quote a
+  // source (a URL with `user:password@`) goes through redactUrls.
+  const warn = (message: string) => warnings.push({ scope: "config", message: redactUrls(message) })
   const config: Config = { marketplaces: [], plugins: [], updateIntervalHours: 24 }
 
   if (options === undefined || options === null) return { config, warnings }
@@ -99,6 +103,12 @@ function parseMarketplace(name: string, value: unknown, warn: (m: string) => voi
     if (typeof ref !== "string" || ref.length === 0) {
       warn(`marketplace "${name}": "ref" must be a non-empty string; ignored`)
     } else if (source.kind === "git") {
+      // The ref reaches git as an argument (`--branch <ref>`), so an
+      // option-looking value (`--upload-pack=...`) is refused outright.
+      if (!isValidRef(ref)) {
+        warn(`marketplace "${name}": invalid "ref" "${clipValue(ref)}" (letters, digits, ".", "_", "-" and "/" only; must not start with "-", contain "..", or start or end with "/"); marketplace skipped`)
+        return undefined
+      }
       ;(source as GitSource).ref = ref
     } else {
       warn(`marketplace "${name}": "ref" has no effect on a local source; ignored`)
@@ -159,6 +169,10 @@ function parsePlugins(raw: unknown, config: Config, warn: (m: string) => void): 
       if (value["namespace"] !== undefined) {
         if (typeof value["namespace"] !== "string" || value["namespace"].length === 0) {
           warn(`plugin "${key}": "namespace" must be a non-empty string; ignored`)
+        } else if (kebab(value["namespace"]).length === 0) {
+          // An all-non-ASCII namespace would leave skill IDs and MCP names
+          // unprefixed; drop it here so the manifest/entry name is used.
+          warn(`plugin "${key}": "namespace" "${clipValue(value["namespace"])}" normalizes to an empty namespace; ignored`)
         } else {
           namespace = value["namespace"]
         }

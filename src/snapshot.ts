@@ -4,6 +4,7 @@
 
 import { realpathSync, statSync } from "node:fs"
 import { resolveInside } from "./paths"
+import { redactUrls } from "./redact"
 import { findEntry, readMarketplace, type MarketplaceFile } from "./marketplace"
 import { resolvePlugin } from "./resolve"
 import { collectSkills } from "./skills"
@@ -19,6 +20,8 @@ export function buildSnapshot(config: Config, env: SnapshotEnv): Snapshot {
   const warnings: Warning[] = []
   const skills: SkillRecord[] = []
   const mcp: Record<string, McpRecord> = {}
+  const mcpOwners: Record<string, string> = {}
+  const loaded: string[] = []
   const missing: GitSource[] = []
 
   const missingKeys = new Set<string>()
@@ -31,6 +34,9 @@ export function buildSnapshot(config: Config, env: SnapshotEnv): Snapshot {
 
   // real SKILL.md path -> plugin key of the first plugin in config order that got it
   const skillOwners = new Map<string, string>()
+  // skill ID -> plugin key of the first plugin in config order that got it
+  // (kebab can fold `<ns1>-<leaf>` onto `<ns2>`, so even unique namespaces can collide)
+  const skillIds = new Map<string, string>()
   // namespace -> plugin key (cross-plugin conflicts are skipped with a warning)
   const usedNamespaces = new Map<string, string>()
 
@@ -38,7 +44,8 @@ export function buildSnapshot(config: Config, env: SnapshotEnv): Snapshot {
 
   for (const toggle of config.plugins) {
     const scope = `plugin:${toggle.key}`
-    const pluginWarn = (message: string) => warnings.push({ scope, message })
+    // URLs in warnings (clone addresses, source paths) never keep credentials.
+    const pluginWarn = (message: string) => warnings.push({ scope: redactUrls(scope), message: redactUrls(message) })
 
     const marketConfig = config.marketplaces.find((m) => m.name === toggle.marketplace)
     if (marketConfig === undefined) {
@@ -49,7 +56,7 @@ export function buildSnapshot(config: Config, env: SnapshotEnv): Snapshot {
     let state = marketStates.get(marketConfig.name)
     if (state === undefined) {
       state = loadMarketplace(marketConfig, env, addMissing, (message) =>
-        warnings.push({ scope: `marketplace:${marketConfig.name}`, message }),
+        warnings.push({ scope: redactUrls(`marketplace:${marketConfig.name}`), message: redactUrls(message) }),
       )
       marketStates.set(marketConfig.name, state)
       if (state.status === "ok") warnings.push(...state.market.warnings)
@@ -131,6 +138,10 @@ export function buildSnapshot(config: Config, env: SnapshotEnv): Snapshot {
     }
     usedNamespaces.set(plugin.namespace, toggle.key)
 
+    // Resolved end to end this round: marketplace on disk, source on disk,
+    // no conflict and no error. A plugin still waiting for a clone is not loaded.
+    loaded.push(toggle.key)
+
     const pluginData = env.pluginDataDir(toggle.marketplace, toggle.plugin)
     const skillsResult = collectSkills({
       scope,
@@ -148,6 +159,13 @@ export function buildSnapshot(config: Config, env: SnapshotEnv): Snapshot {
         continue
       }
       skillOwners.set(skill.path, toggle.key)
+      const idOwner = skillIds.get(skill.id)
+      if (idOwner !== undefined) {
+        // Different namespaces, but kebab folded the IDs together.
+        pluginWarn(`skill ID "${skill.id}" is already provided by ${idOwner}, which is enabled earlier in the config; the skill at ${skill.path} is dropped`)
+        continue
+      }
+      skillIds.set(skill.id, toggle.key)
       skills.push(skill)
     }
 
@@ -160,12 +178,22 @@ export function buildSnapshot(config: Config, env: SnapshotEnv): Snapshot {
         processEnv: env.processEnv,
       })
       warnings.push(...mcpResult.warnings)
-      Object.assign(mcp, mcpResult.servers)
+      // Within one plugin, later config sources replace earlier server names
+      // by design (that happened in collectMcpServers). Across plugins the
+      // first in config order wins; a later name that kebab folded onto it is
+      // skipped with a warning instead of silently replacing it.
+      for (const [name, record] of Object.entries(mcpResult.servers)) {
+        if (Object.hasOwn(mcp, name)) {
+          pluginWarn(`MCP server name "${name}" is already registered by ${mcpOwners[name]}; this server is skipped`)
+          continue
+        }
+        mcp[name] = record
+        mcpOwners[name] = toggle.key
+      }
     }
   }
 
-  // TODO(fix-core): fill mcpOwners and loaded.
-  return { skills, mcp, mcpOwners: {}, loaded: [], warnings, missing }
+  return { skills, mcp, mcpOwners, loaded, warnings, missing }
 }
 
 function loadMarketplace(

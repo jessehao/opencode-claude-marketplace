@@ -5,7 +5,8 @@
 
 import { existsSync, readFileSync, statSync } from "node:fs"
 import path from "node:path"
-import { isPlainObject, kebab, resolveInside } from "./paths"
+import { clipValue, isPlainObject, kebab, resolveInside } from "./paths"
+import { redactUrls } from "./redact"
 import type { MarketEntry } from "./marketplace"
 import type { Warning } from "./types"
 
@@ -63,7 +64,9 @@ const UNSUPPORTED_KEYS: Array<[string, string]> = [
 
 export function resolvePlugin(input: ResolveInput): ResolveResult {
   const warnings: Warning[] = []
-  const warn = (message: string) => warnings.push({ scope: input.scope, message })
+  // Manifest/entry names are arbitrary strings echoed in warnings; URLs (which
+  // may carry credentials) never reach the log unredacted.
+  const warn = (message: string) => warnings.push({ scope: redactUrls(input.scope), message: redactUrls(message) })
   const entry = input.entry.raw
 
   // The manifest: <root>/.claude-plugin/plugin.json. A broken manifest means a
@@ -90,14 +93,32 @@ export function resolvePlugin(input: ResolveInput): ResolveResult {
     }
   }
 
-  // Namespace: user override, else manifest name, else entry name (Claude Code
-  // namespaces components under the manifest name; config keys use the entry name).
+  // Namespace: the user's override, else the manifest name, else the entry
+  // name (Claude Code namespaces components under the manifest name; config
+  // keys use the entry name) — the first that survives kebab normalization.
+  // A name that is all non-ASCII ("写作助手") normalizes to "", which would
+  // strip the prefix from every skill ID and MCP name, so it is never used.
   const manifestName = typeof manifest?.["name"] === "string" ? (manifest["name"] as string) : undefined
   const entryName = input.entry.name
   if (manifestName !== undefined && manifestName !== entryName) {
     warn(`entry name "${entryName}" differs from plugin.json name "${manifestName}"; using "${manifestName}" as the namespace (config keys still use the entry name)`)
   }
-  const namespace = kebab(input.namespaceOverride ?? manifestName ?? entryName)
+  const candidates: Array<[string, string]> = []
+  if (input.namespaceOverride !== undefined) candidates.push(['the configured "namespace"', input.namespaceOverride])
+  if (manifestName !== undefined) candidates.push(["the plugin.json name", manifestName])
+  candidates.push(["the entry name", entryName])
+  let namespace: string | undefined
+  for (const [, value] of candidates) {
+    const normalized = kebab(value)
+    if (normalized.length > 0) {
+      namespace = normalized
+      break
+    }
+  }
+  if (namespace === undefined) {
+    warn(`no usable namespace: ${candidates.map(([label]) => label).join(", ")} all normalize to an empty string; plugin skipped`)
+    return { plugin: undefined, warnings }
+  }
 
   // Skill directories, in order. Exception (as in Claude Code): when the entry's
   // source is the marketplace root and it lists skills, only those load.

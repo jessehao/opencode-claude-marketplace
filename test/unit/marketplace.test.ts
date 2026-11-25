@@ -137,6 +137,62 @@ describe("readMarketplace", () => {
     expect(warnings).toEqual([])
     expect(entries[0]?.source).toEqual({ kind: "relative", path: "./plugins/formatter" })
   })
+
+  test("hostile sha and ref values are refused before they can reach git", () => {
+    const dir = tempDir()
+    mkdirSync(path.join(dir, ".claude-plugin"))
+    // The exact reported shape: a url source whose sha is a git option.
+    const evilSha = `--upload-pack=${"sh".repeat(30)}`
+    writeFileSync(
+      path.join(dir, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({
+        plugins: [
+          { name: "pwned", source: { source: "url", url: "file:///srv/market", sha: evilSha } },
+          { name: "badref", source: { source: "url", url: "file:///srv/market", ref: "--upload-pack=evil" } },
+          { name: "dots", source: { source: "git-subdir", url: "acme/mono", path: "tools/x", ref: "a/../b" } },
+          { name: "oksha", source: { source: "url", url: "file:///srv/market", sha: "abc1234" } },
+        ],
+      }),
+    )
+    const { entries, warnings } = readMarketplace("m", dir)
+    expect(entries.find((e) => e.name === "pwned")?.source.kind).toBe("invalid")
+    expect(entries.find((e) => e.name === "badref")?.source.kind).toBe("invalid")
+    expect(entries.find((e) => e.name === "dots")?.source.kind).toBe("invalid")
+    expect(entries.find((e) => e.name === "oksha")?.source.kind).toBe("git")
+    expect(warnings.length).toBe(3)
+    const shaWarning = warnings.find((w) => w.message.includes('invalid "sha"'))
+    expect(shaWarning?.message).toContain('plugin "pwned"')
+    // Clipped to 40 characters, never echoed whole.
+    expect(shaWarning?.message).toContain(evilSha.slice(0, 40) + "...")
+    expect(shaWarning?.message).not.toContain(evilSha)
+    const refWarning = warnings.find((w) => w.message.includes('invalid "ref"'))
+    expect(refWarning?.message).toContain('plugin "badref"')
+    expect(warnings.some((w) => w.message.includes('plugin "dots"') && w.message.includes('invalid "ref"'))).toBe(true)
+  })
+
+  test("a token in a git-subdir URL never reaches a warning", () => {
+    const dir = tempDir()
+    mkdirSync(path.join(dir, ".claude-plugin"))
+    writeFileSync(
+      path.join(dir, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({
+        plugins: [
+          {
+            name: "p",
+            source: {
+              source: "git-subdir",
+              url: "https://x-access-token:ghp_topsecret@github.com/a/b.git",
+              path: "/etc",
+            },
+          },
+        ],
+      }),
+    )
+    const { warnings } = readMarketplace("m", dir)
+    expect(warnings.length).toBe(1)
+    expect(warnings[0]?.message).not.toContain("ghp_topsecret")
+    expect(warnings[0]?.message).toContain("https://github.com/a/b.git")
+  })
 })
 
 describe("findEntry", () => {

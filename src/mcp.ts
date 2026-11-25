@@ -5,6 +5,7 @@
 
 import { readFileSync } from "node:fs"
 import { isPlainObject, kebab } from "./paths"
+import { redactUrls } from "./redact"
 import type { McpSpec } from "./resolve"
 import type { McpRecord, Warning } from "./types"
 
@@ -31,7 +32,9 @@ export interface McpResult {
 
 export function collectMcpServers(input: McpInput): McpResult {
   const warnings: Warning[] = []
-  const warn = (message: string) => warnings.push({ scope: input.scope, message })
+  // Server names and translated values come from marketplace files and may
+  // contain URLs; nothing reaches the log with credentials in it.
+  const warn = (message: string) => warnings.push({ scope: redactUrls(input.scope), message: redactUrls(message) })
   const servers: Record<string, McpRecord> = {}
 
   for (const spec of input.specs) {

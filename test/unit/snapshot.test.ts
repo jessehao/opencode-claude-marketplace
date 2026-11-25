@@ -224,6 +224,7 @@ describe("buildSnapshot", () => {
     expect(snap.missing).toEqual([])
     expect(snap.warnings).toEqual([])
     expect(snap.skills.map((s) => s.id)).toEqual(["subdirplugin-deep"])
+    expect(snap.loaded).toEqual(["subdirplugin@sub"])
   })
 
   test("mcp: false registers skills but no MCP servers", () => {
@@ -266,5 +267,135 @@ describe("buildSnapshot", () => {
     expect(snap.mcp).toEqual({})
     const messages = snap.warnings.map((w) => w.message)
     expect(messages.some((m) => m.includes("linked.json") && m.includes("escapes"))).toBe(true)
+  })
+
+  test("mcpOwners names each server's plugin; loaded lists only fully resolved plugins", () => {
+    const config = configOf({ sub: subRoot }, {
+      "writer@sub": true,
+      "renamed@sub": true,
+      "ghost@sub": true,
+      "remotegit@sub": true,
+      "subdirplugin@sub": true,
+      "urlplugin@sub": true,
+    })
+    const snap = buildSnapshot(config, makeEnv())
+    expect(snap.mcpOwners).toEqual({ "writer-text-tools": "writer@sub" })
+    // ghost fails to resolve; remotegit, subdirplugin and urlplugin are still
+    // waiting for their clones (they are in `missing`), so none is loaded.
+    expect(snap.loaded).toEqual(["writer@sub", "renamed@sub"])
+  })
+
+  test("a manifest name that normalizes to empty falls back to the entry name", () => {
+    // The review's repro: kebab(manifest name) is "", so skill IDs and MCP
+    // names lost their prefix and the plugin's MCP could replace the user's
+    // own same-named server. Now the entry name keeps them prefixed.
+    const market = tempDir()
+    mkdirSync(path.join(market, ".claude-plugin"))
+    mkdirSync(path.join(market, "p", "skills", "helper"), { recursive: true })
+    mkdirSync(path.join(market, "p", ".claude-plugin"), { recursive: true })
+    writeFileSync(
+      path.join(market, "p", "skills", "helper", "SKILL.md"),
+      "---\nname: Helper\ndescription: x\n---\nH\n",
+    )
+    writeFileSync(
+      path.join(market, "p", ".claude-plugin", "plugin.json"),
+      JSON.stringify({ name: "写作助手", mcpServers: { tools: { command: "run" } } }),
+    )
+    writeFileSync(
+      path.join(market, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({ plugins: [{ name: "writer", source: "./p" }] }),
+    )
+    const snap = buildSnapshot(configOf({ m: market }, { "writer@m": true }), makeEnv())
+    expect(snap.skills.map((s) => s.id)).toEqual(["writer-helper"])
+    expect(Object.keys(snap.mcp)).toEqual(["writer-tools"])
+    expect(snap.mcpOwners).toEqual({ "writer-tools": "writer@m" })
+  })
+
+  test("skill IDs that fold together across plugins: config order wins", () => {
+    // Namespace "foo" + directory "bar-baz" and namespace "foo-bar" +
+    // directory "baz" kebab onto the same ID.
+    const marketA = tempDir()
+    const marketB = tempDir()
+    for (const [market, dir, body] of [
+      [marketA, "bar-baz", "A"],
+      [marketB, "baz", "B"],
+    ] as const) {
+      mkdirSync(path.join(market, ".claude-plugin"))
+      mkdirSync(path.join(market, "skills", dir), { recursive: true })
+      writeFileSync(path.join(market, "skills", dir, "SKILL.md"), `---\nname: ${body}\ndescription: x\n---\n${body}\n`)
+    }
+    writeFileSync(
+      path.join(marketA, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({ plugins: [{ name: "foo", source: ".", skills: ["./skills/bar-baz"] }] }),
+    )
+    writeFileSync(
+      path.join(marketB, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({ plugins: [{ name: "foo-bar", source: ".", skills: ["./skills/baz"] }] }),
+    )
+    const snap = buildSnapshot(
+      configOf({ ma: marketA, mb: marketB }, { "foo@ma": true, "foo-bar@mb": true }),
+      makeEnv(),
+    )
+    expect(snap.skills.map((s) => s.id)).toEqual(["foo-bar-baz"])
+    expect(snap.skills[0]?.name).toBe("A")
+    const collision = snap.warnings.find((w) => w.message.includes("is already provided by"))
+    expect(collision?.scope).toBe("plugin:foo-bar@mb")
+    expect(collision?.message).toContain("foo@ma")
+  })
+
+  test("MCP names that fold together across plugins: the later server is skipped with a warning", () => {
+    // kebab("foo-Bar_Baz") and kebab("foo-bar-baz") are the same name.
+    const marketA = tempDir()
+    const marketB = tempDir()
+    mkdirSync(path.join(marketA, ".claude-plugin"))
+    writeFileSync(
+      path.join(marketA, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({ plugins: [{ name: "foo", source: ".", mcpServers: { "Bar_Baz": { command: "first" } } }] }),
+    )
+    mkdirSync(path.join(marketB, ".claude-plugin"))
+    writeFileSync(
+      path.join(marketB, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({ plugins: [{ name: "foo-bar", source: ".", mcpServers: { baz: { command: "second" } } }] }),
+    )
+    const snap = buildSnapshot(
+      configOf({ ma: marketA, mb: marketB }, { "foo@ma": true, "foo-bar@mb": true }),
+      makeEnv(),
+    )
+    expect(Object.keys(snap.mcp)).toEqual(["foo-bar-baz"])
+    const server = snap.mcp["foo-bar-baz"]
+    expect(server?.type).toBe("local")
+    if (server?.type === "local") expect(server.command).toEqual(["first"])
+    expect(snap.mcpOwners).toEqual({ "foo-bar-baz": "foo@ma" })
+    const collision = snap.warnings.find((w) => w.message.includes("already registered by"))
+    expect(collision?.scope).toBe("plugin:foo-bar@mb")
+    expect(collision?.message).toContain("foo@ma")
+  })
+
+  test("URLs in snapshot warnings never keep their credentials", () => {
+    const market = tempDir()
+    mkdirSync(path.join(market, ".claude-plugin"))
+    writeFileSync(
+      path.join(market, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({
+        plugins: [
+          {
+            name: "p",
+            source: {
+              source: "git-subdir",
+              url: "https://x-access-token:ghp_topsecret@github.com/a/b.git",
+              path: "tools/x",
+            },
+          },
+        ],
+      }),
+    )
+    // The "clone" exists but does not contain tools/x.
+    const clone = tempDir()
+    const env: SnapshotEnv = makeEnv({ lookup: () => clone })
+    const snap = buildSnapshot(configOf({ m: market }, { "p@m": true }), env)
+    expect(snap.skills).toEqual([])
+    const messages = snap.warnings.map((w) => w.message).join("\n")
+    expect(messages).not.toContain("ghp_topsecret")
+    expect(messages).toContain("https://github.com/a/b.git")
   })
 })

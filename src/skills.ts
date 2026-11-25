@@ -6,6 +6,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import path from "node:path"
 import { isPlainObject, kebab } from "./paths"
+import { redactUrls } from "./redact"
 import type { SkillRecord, Warning } from "./types"
 
 export interface SkillsInput {
@@ -31,7 +32,7 @@ export interface SkillsResult {
  */
 export function collectSkills(input: SkillsInput): SkillsResult {
   const warnings: Warning[] = []
-  const warn = (message: string) => warnings.push({ scope: input.scope, message })
+  const warn = (message: string) => warnings.push({ scope: redactUrls(input.scope), message: redactUrls(message) })
   const skills: SkillRecord[] = []
   const seen = new Set<string>()
 
@@ -125,7 +126,37 @@ export function collectSkills(input: SkillsInput): SkillsResult {
     }
   }
 
-  return { skills, warnings }
+  return { skills: resolveIdCollisions(skills, warn), warnings }
+}
+
+/**
+ * Kebab normalization can fold several skill directories onto one ID
+ * (`Foo_Bar`, `foo-bar`, `foo bar` all become `p-foo-bar`); OpenCode registers
+ * by ID and the later one would silently replace the earlier one. Keep the
+ * skill whose directory name sorts first (path breaks exact ties) and warn
+ * once per dropped SKILL.md.
+ */
+function resolveIdCollisions(skills: SkillRecord[], warn: (m: string) => void): SkillRecord[] {
+  const kept: SkillRecord[] = []
+  const winners = new Map<string, { dir: string; skill: SkillRecord }>()
+  for (const skill of skills) {
+    const dir = path.basename(path.dirname(skill.path))
+    const winner = winners.get(skill.id)
+    if (winner === undefined) {
+      winners.set(skill.id, { dir, skill })
+      kept.push(skill)
+      continue
+    }
+    const sortsFirst = dir < winner.dir || (dir === winner.dir && skill.path < winner.skill.path)
+    const dropped = sortsFirst ? winner.skill : skill
+    const keptSkill = sortsFirst ? skill : winner.skill
+    warn(`skill "${dropped.path}" normalizes to the same ID "${skill.id}" as "${keptSkill.path}"; it is dropped (the directory name that sorts first wins)`)
+    if (sortsFirst) {
+      kept[kept.indexOf(winner.skill)] = skill
+      winners.set(skill.id, { dir, skill })
+    }
+  }
+  return kept
 }
 
 interface ParsedSkill {

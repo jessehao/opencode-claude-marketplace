@@ -7,7 +7,8 @@
 
 import { readFileSync } from "node:fs"
 import path from "node:path"
-import { isPlainObject } from "./paths"
+import { clipValue, isPlainObject, isValidRef, isValidSha } from "./paths"
+import { redactUrls } from "./redact"
 import { normalizeGitUrl } from "./config"
 import type { GitSource, Warning } from "./types"
 
@@ -36,7 +37,9 @@ export interface MarketplaceFile {
 /** Read and parse a marketplace.json. Warnings use the `marketplace:<name>` scope. */
 export function readMarketplace(marketplaceName: string, root: string): MarketplaceFile {
   const warnings: Warning[] = []
-  const warn = (message: string) => warnings.push({ scope: `marketplace:${marketplaceName}`, message })
+  // Entry names and raw source objects are echoed in warnings; a URL with
+  // credentials must never reach the log, so everything goes through redactUrls.
+  const warn = (message: string) => warnings.push({ scope: redactUrls(`marketplace:${marketplaceName}`), message: redactUrls(message) })
   const entries: MarketEntry[] = []
 
   const file = path.join(root, ".claude-plugin", "marketplace.json")
@@ -73,6 +76,12 @@ export function readMarketplace(marketplaceName: string, root: string): Marketpl
       return
     }
     const source = classifyEntrySource(raw["source"], pluginRoot)
+    if (source.kind === "git" && !checkGitIdentifiers(name, source.git, warn)) {
+      // The entry keeps its slot (as an invalid source) so a plugin the config
+      // enables still gets its per-plugin "cannot load" warning.
+      entries.push({ name, source: { kind: "invalid" }, raw })
+      return
+    }
     if (source.kind === "invalid") {
       warn(`plugin "${name}" has an invalid source (${JSON.stringify(raw["source"])}); it can never load`)
     }
@@ -141,6 +150,24 @@ function gitSource(url: string, obj: Record<string, unknown>): GitSource {
   if (typeof ref === "string" && ref.length > 0) git.ref = ref
   if (typeof sha === "string" && sha.length > 0) git.sha = sha
   return git
+}
+
+/**
+ * A marketplace's `sha`/`ref` reach git as arguments (a fetch target, a
+ * `--branch` value), so a hostile value such as `--upload-pack=<command>` must
+ * be refused here, before anything is cloned. Warns (clipped to 40 chars) and
+ * returns false; the entry is then unusable.
+ */
+function checkGitIdentifiers(pluginName: string, git: GitSource, warn: (m: string) => void): boolean {
+  if (git.sha !== undefined && !isValidSha(git.sha)) {
+    warn(`plugin "${pluginName}": invalid "sha" "${clipValue(git.sha)}" (expected 7-64 hex characters); the plugin can never load`)
+    return false
+  }
+  if (git.ref !== undefined && !isValidRef(git.ref)) {
+    warn(`plugin "${pluginName}": invalid "ref" "${clipValue(git.ref)}" (letters, digits, ".", "_", "-" and "/" only; must not start with "-", contain "..", or start or end with "/"); the plugin can never load`)
+    return false
+  }
+  return true
 }
 
 function errorMessage(error: unknown): string {
