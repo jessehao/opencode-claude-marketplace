@@ -138,8 +138,9 @@ The manifest is `<root>/.claude-plugin/plugin.json` when present. Entry and mani
 Claude Code plugins reference ("Marketplace entries and the manifest") specifies:
 
 - no `plugin.json`: the entry is the manifest, whatever `strict` says;
-- `plugin.json` with `strict` unset or `true`: entry `skills` are appended to the manifest's, entry
-  `mcpServers` merge after the manifest's;
+- `plugin.json` with `strict` unset or `true`: entry `skills` are appended to the manifest's. Entry
+  `mcpServers` are ignored with a warning: Claude Code appends only `commands`, `agents`, `skills`,
+  `outputStyles` and `themes` from the entry in this case;
 - `plugin.json` with `strict: false` and component keys in the entry: conflict, plugin skipped.
 
 The namespace used for skill IDs and MCP names is the plugin's configured `namespace`, else the
@@ -161,8 +162,9 @@ Skill directories for a plugin, in order:
 2. Manifest `skills` paths (they add to the default).
 3. Entry `skills` paths (appended as above).
 
-A listed path that contains `SKILL.md` is one skill; otherwise its direct subdirectories that contain
-`SKILL.md` are. Duplicates (same real path) are registered once.
+A listed path that contains `SKILL.md` is one skill (including `"."`, the plugin root itself);
+otherwise its direct subdirectories that contain `SKILL.md` are. Duplicates (same real path) are
+registered once.
 
 Registration (`Skill.Info`: required `id`, `name`, `path`, `content`; optional `description`,
 `autoinvoke`):
@@ -191,7 +193,8 @@ to Claude Code's `/plugin:skill` names inside skill text do not match the OpenCo
 
 Sources, merged in this order with later names replacing earlier ones (as in Claude Code):
 `<root>/.mcp.json` (either `{ "mcpServers": { ... } }` or a bare map), then manifest `mcpServers`,
-then entry `mcpServers` (each a `.json` path, an inline map, or an array of both). `.mcpb` / `.dxt`
+or the entry's `mcpServers` when the entry is the manifest (each a `.json` path, an inline map, or an
+array of both). `.mcpb` / `.dxt`
 bundles are unsupported in phase 1.
 
 | Claude Code | OpenCode (`Mcp` config) |
