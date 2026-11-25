@@ -1,3 +1,4 @@
 node_modules/
 spike/oc-home/
 spike/output/
+.worktrees/
