@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Minimal stdio MCP server for the e2e test (adapted from
-// spike/fixtures/mcp/echo-server.mjs). It writes its pid to the file named by
+// the API spike's echo server). It writes its pid to the file named by
 // CM_E2E_PID_FILE so the script can prove the process dies when the plugin is
 // disabled, and exits when its stdin closes.
 

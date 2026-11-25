@@ -1,6 +1,6 @@
 # Design: Claude Code marketplaces for OpenCode
 
-Status: phase 1 design. API facts come from the spike in `spike/` (OpenCode 2.4.1) unless a document is cited.
+Status: phase 1 design. API facts marked "spike" come from an API spike on OpenCode 2.4.1 (commit `af509cb`; removed once `scripts/e2e.sh` covered the same ground) unless a document is cited.
 
 ## Goal
 
@@ -257,7 +257,7 @@ copy), so it is a dev dependency used for types only. Tests run with `bun test`.
 - Integration (`bun test`, local bare repos over `file://`, no network): clone, update, sha pin,
   URL change, offline start with existing clones, failed clone keeps the old one, two concurrent
   clones of one repo, stale lock.
-- End to end (`scripts/e2e.sh`, adapted from `spike/run.sh`): an isolated OpenCode (`XDG_*` in a temp
+- End to end (`scripts/e2e.sh`): an isolated OpenCode (`XDG_*` in a temp
   dir, `opencode serve` + `OPENCODE_PASSWORD`, polling) loading this plugin with a fixture
   marketplace served over `file://`; asserts the skills and MCP servers that `opencode api skill.list`
   and `opencode mcp list` report, that `opencode.json` is unchanged, and that disabling a plugin in the

@@ -1,0 +1,105 @@
+# opencode-claude-marketplace
+
+An [OpenCode](https://opencode.ai) plugin that installs plugins from **Claude Code plugin
+marketplaces**. You list marketplaces and turn plugins on or off in OpenCode's own config; the
+plugin clones the marketplaces and registers each enabled plugin's skills and MCP servers.
+
+It does not read or sync Claude Code's own install state. Each tool keeps its own set of plugins.
+
+## Requirements
+
+- OpenCode 2.4 or later (V2 plugins)
+- `git` on `PATH`, with credentials for any private marketplace (credential helper or ssh-agent)
+
+## Install
+
+Add the plugin to `plugins` in `opencode.json` (global: `~/.config/opencode/opencode.json`) with its
+options. From a local checkout:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "/path/to/opencode-claude-marketplace",
+      "options": {
+        "marketplaces": {
+          "acme": { "source": "github:acme/claude-plugins" }
+        },
+        "plugins": {
+          "writing@acme": true
+        }
+      }
+    }
+  ]
+}
+```
+
+OpenCode reloads plugins when the config changes, so edits take effect without a restart.
+
+## Options
+
+| Option | Meaning |
+| --- | --- |
+| `marketplaces.<name>.source` | `github:owner/repo`, a git URL (`https://`, `ssh://`, `git@host:path`, `file://`), or an absolute local directory, used in place and never modified |
+| `marketplaces.<name>.ref` | Branch or tag to follow (git sources only). Default: the remote's default branch |
+| `plugins["<plugin>@<marketplace>"]` | `true` to enable, `false` or absent to leave off |
+| `plugins[...].mcp` | Object form `{ "enabled": true, "mcp": false }`: load the plugin's skills but not its MCP servers |
+| `plugins[...].namespace` | Object form: override the prefix of the plugin's skill IDs and MCP names, for example when two marketplaces both have a `writing` plugin |
+| `updateIntervalHours` | How often clones are refreshed in the background. Default `24`; `0` never refreshes an existing clone |
+
+Names use the plugin's entry in the marketplace's `marketplace.json`, the same names Claude Code
+installs with.
+
+## What gets loaded
+
+**Skills.** Every skill of an enabled plugin is registered with the ID `<plugin>-<skill>`, or just
+`<plugin>` for a plugin that is a single skill. `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}` in
+`SKILL.md` are replaced with real paths, and the model can read the skill's supporting files.
+
+**MCP servers.** Servers from the plugin's `.mcp.json` and manifest are registered as
+`<plugin>-<server>`: stdio servers as local servers, `http` servers as remote ones.
+`${CLAUDE_PLUGIN_ROOT}`, `${CLAUDE_PLUGIN_DATA}`, `${CLAUDE_PROJECT_DIR}`, `${VAR}` and
+`${VAR:-default}` are resolved.
+
+Registrations exist only at runtime; your `opencode.json` is never edited.
+
+**Plugin sources.** Plugins inside the marketplace repository, and plugins whose marketplace entry
+points at another repository (`github`, `url`, `git-subdir`, including pinned `ref` and `sha`).
+
+**Not yet supported** (logged and skipped): hooks, commands, agents, LSP servers, output styles,
+`userConfig`, plugin `dependencies`, `npm` and `archive` sources, MCP `sse`/`ws` servers and `.mcpb`
+bundles, git submodules. `command` sources are refused because they would run a command from the
+marketplace on every load.
+
+## Updates and offline use
+
+Startup never waits for the network: the plugin registers what is already cloned, then clones or
+refreshes in the background and reloads when something changed. Without network access it keeps
+using the existing clones. Clones and plugin data live in
+`$XDG_DATA_HOME/opencode-claude-marketplace` (default `~/.local/share/opencode-claude-marketplace`).
+
+## Trust
+
+Enabling a plugin runs code from its repository with your permissions: its MCP server commands start
+as soon as it loads, and a later update can change them. This is the same trust model as Claude
+Code. Enable plugins only from marketplaces you trust; set `"mcp": false` on a plugin, or
+`updateIntervalHours` to `0`, if you want to review changes first. When an update changes MCP
+servers, the plugin logs which ones.
+
+The plugin itself runs `git` without a shell, never runs repository hooks, and writes only under its
+data directory.
+
+## Troubleshooting
+
+Every problem is logged as a warning starting with `[claude-marketplace]` in OpenCode's server log
+(run `opencode serve --print-logs` to see it live). Typical ones: a plugin name not listed in its
+marketplace, a clone that failed (credentials, network), an unsupported component.
+
+## Known limits
+
+- Variables are substituted in `SKILL.md` only, not in a skill's supporting files.
+- Skill text that refers to Claude Code's `/plugin:skill` names does not match the OpenCode IDs.
+
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
