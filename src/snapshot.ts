@@ -9,7 +9,8 @@ import { findEntry, readMarketplace, type MarketplaceFile } from "./marketplace"
 import { resolvePlugin } from "./resolve"
 import { collectSkills } from "./skills"
 import { collectMcpServers } from "./mcp"
-import type { Config, GitSource, MarketplaceConfig, McpRecord, SkillRecord, Snapshot, SnapshotEnv, Warning } from "./types"
+import { collectHooks } from "./hooks"
+import type { Config, GitSource, HookRecord, MarketplaceConfig, McpRecord, SkillRecord, Snapshot, SnapshotEnv, Warning } from "./types"
 
 type MarketState =
   | { status: "missing" } // git clone not on disk yet: the caller will clone it in the background
@@ -21,6 +22,7 @@ export function buildSnapshot(config: Config, env: SnapshotEnv): Snapshot {
   const skills: SkillRecord[] = []
   const mcp: Record<string, McpRecord> = {}
   const mcpOwners: Record<string, string> = {}
+  const hooks: HookRecord[] = []
   const loaded: string[] = []
   const missing: GitSource[] = []
 
@@ -191,10 +193,24 @@ export function buildSnapshot(config: Config, env: SnapshotEnv): Snapshot {
         mcpOwners[name] = toggle.key
       }
     }
+
+    if (toggle.hooks) {
+      const hooksResult = collectHooks({
+        scope,
+        owner: toggle.key,
+        namespace: plugin.namespace,
+        ...(plugin.defaultHookFile !== undefined ? { defaultHookFile: plugin.defaultHookFile } : {}),
+        hookSpecs: plugin.hookSpecs,
+        ...(plugin.entryHookReplace !== undefined ? { entryHookReplace: plugin.entryHookReplace } : {}),
+        pluginRoot,
+        pluginData,
+      })
+      warnings.push(...hooksResult.warnings)
+      hooks.push(...hooksResult.hooks)
+    }
   }
 
-  // TODO(p2-hooks): resolve hooks of enabled plugins (src/hooks.ts).
-  return { skills, mcp, mcpOwners, loaded, hooks: [], warnings, missing }
+  return { skills, mcp, mcpOwners, loaded, hooks, warnings, missing }
 }
 
 function loadMarketplace(

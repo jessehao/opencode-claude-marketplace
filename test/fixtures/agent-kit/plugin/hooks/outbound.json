@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__.*__(slack_send_message|slack_schedule_message|slack_send_message_draft|addCommentToJiraIssue)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/outbound-check.mjs\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

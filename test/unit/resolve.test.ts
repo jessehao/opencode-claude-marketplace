@@ -32,7 +32,10 @@ describe("resolvePlugin", () => {
     expect(plugin?.namespace).toBe("writer")
     expect(plugin?.skillDirs).toEqual([path.join(pluginRoot, "skills")])
     expect(plugin?.mcpSpecs).toEqual([{ file: path.join(pluginRoot, ".mcp.json") }])
-    expect(plugin?.unsupported).toContain("hooks")
+    // Phase 2 resolves hooks: the default location is exposed, not "unsupported".
+    expect(plugin?.defaultHookFile).toBe(path.join(pluginRoot, "hooks", "hooks.json"))
+    expect(plugin?.hookSpecs).toEqual([])
+    expect(plugin?.unsupported).not.toContain("hooks")
     expect(plugin?.unsupported).toContain("commands")
     expect(plugin?.unsupported).toContain("agents")
     expect(plugin?.unsupported).not.toContain("lspServers")

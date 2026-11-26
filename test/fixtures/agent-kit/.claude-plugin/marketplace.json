@@ -1,0 +1,4 @@
+{
+  "name": "agent-kit",
+  "plugins": [{ "name": "kit", "source": "./plugin" }]
+}

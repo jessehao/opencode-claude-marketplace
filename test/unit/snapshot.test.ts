@@ -83,12 +83,27 @@ describe("buildSnapshot", () => {
     expect(messages.some((m) => m.includes("command sources are refused"))).toBe(true)
     // name mismatch warning for the renamed plugin.
     expect(messages.some((m) => m.includes('"actual-name"'))).toBe(true)
-    // unsupported components, one warning listing them.
+    // unsupported components, one warning listing them (hooks are phase 2 now).
     const unsupported = snap.warnings.find((w) => w.message.includes("components phase 1 does not support"))
-    expect(unsupported?.message).toContain("hooks")
     expect(unsupported?.message).toContain("commands")
     expect(unsupported?.message).toContain("agents")
+    expect(unsupported?.message).not.toContain("hooks")
     expect(snap.warnings.filter((w) => w.message.includes("components phase 1 does not support")).length).toBe(1)
+
+    // The writer's hooks/hooks.json resolved into one record, with no warning.
+    expect(snap.warnings.some((w) => w.message.includes("hooks"))).toBe(false)
+    expect(snap.hooks.length).toBe(1)
+    const hook = snap.hooks[0]
+    expect(hook?.owner).toBe("writer@sub")
+    expect(hook?.namespace).toBe("writer")
+    expect(hook?.event).toBe("PreToolUse")
+    expect(hook?.matcher).toBe("Write|Edit")
+    expect(hook?.command).toBe('"${CLAUDE_PLUGIN_ROOT}"/scripts/format.sh')
+    expect(hook?.timeoutSec).toBe(600)
+    expect(hook?.async).toBe(false)
+    expect(hook?.onFailure).toBe("continue")
+    expect(hook?.pluginRoot).toBe(writerRoot)
+    expect(hook?.pluginData).toBe("/data/plugin-data/sub--writer")
   })
 
   test("flat skills marketplace: subsets, dedupe and the root exception", () => {

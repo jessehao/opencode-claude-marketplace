@@ -1,0 +1,4 @@
+{
+  "name": "kit",
+  "hooks": ["./hooks/memory.json", "./hooks/pr-gate.json", "./hooks/outbound.json"]
+}

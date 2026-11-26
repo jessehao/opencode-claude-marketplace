@@ -13,6 +13,13 @@ import type { Warning } from "./types"
 /** One MCP server-map source, in merge order. Files are already resolved and containment-checked. */
 export type McpSpec = { file: string } | { inline: Record<string, unknown> }
 
+/**
+ * One hooks config source, in merge order (the plugins reference "hooks" key:
+ * a `.json` file path or an inline event map). Files are already resolved and
+ * containment-checked.
+ */
+export type HookSpec = { file: string } | { inline: Record<string, unknown> }
+
 export interface ResolvedPlugin {
   /** Kebab-cased namespace for skill IDs and MCP server names. */
   namespace: string
@@ -20,6 +27,16 @@ export interface ResolvedPlugin {
   skillDirs: string[]
   /** MCP config sources in merge order (later server names replace earlier). */
   mcpSpecs: McpSpec[]
+  /** Hooks config sources declared by the manifest (or the entry when it is the manifest), in merge order. */
+  hookSpecs: HookSpec[]
+  /** Real path of `<root>/hooks/hooks.json` when the default location exists. */
+  defaultHookFile?: string
+  /**
+   * The marketplace entry's inline hooks when the plugin has its own plugin.json:
+   * its matchers for an event replace the manifest's for that event (Claude Code
+   * plugins reference, "How entry fields combine with plugin.json").
+   */
+  entryHookReplace?: Record<string, unknown>
   /** Components present in this plugin that phase 1 ignores. */
   unsupported: string[]
 }
@@ -49,7 +66,6 @@ const STRICT_CONFLICT_KEYS = ["commands", "agents", "skills", "hooks", "outputSt
 
 /** Manifest/entry keys of components phase 1 does not load, with the label used in warnings. */
 const UNSUPPORTED_KEYS: Array<[string, string]> = [
-  ["hooks", "hooks"],
   ["commands", "commands"],
   ["agents", "agents"],
   ["lspServers", "lspServers"],
@@ -164,11 +180,44 @@ export function resolvePlugin(input: ResolveInput): ResolveResult {
     addMcpSpecs(entry["mcpServers"], "marketplace entry mcpServers", mcpSpecs, input, warn)
   }
 
+  // Hooks (phase 2). Sources as in Claude Code ("How each key combines with its
+  // default location", "Marketplace entries and the manifest"): the default
+  // hooks/hooks.json merges with what the manifest declares; an entry's hooks
+  // load only in the inline object form — when the entry is the manifest they
+  // are one more source, and with a plugin.json they replace the manifest's
+  // matchers per event. Paths resolve inside the plugin root.
+  const hookSpecs: HookSpec[] = []
+  let defaultHookFile: string | undefined
+  if (existsSync(path.join(input.pluginRoot, "hooks", "hooks.json"))) {
+    const real = resolveInside(input.pluginRoot, "hooks/hooks.json")
+    if (real === undefined) warn("hooks/hooks.json could not be resolved inside the plugin root; skipped")
+    else defaultHookFile = real
+  }
+  addHookSpecs(manifest?.["hooks"], "plugin.json hooks", hookSpecs, input, warn)
+  let entryHookReplace: Record<string, unknown> | undefined
+  if (manifest !== undefined) {
+    const entryHooks = entry["hooks"]
+    if (entryHooks !== undefined) {
+      if (isPlainObject(entryHooks)) entryHookReplace = entryHooks
+      else warn('the marketplace entry declares "hooks" outside the inline object form, which marketplace entries do not support; ignored')
+    }
+  } else if (entry["hooks"] !== undefined) {
+    // No plugin.json: the entry is the manifest, so its inline hooks count as
+    // a manifest source (Claude Code: "Entry hooks loads only in the inline
+    // object form"; a path or array there is "not yet supported").
+    const entryHooks = entry["hooks"]
+    if (isPlainObject(entryHooks)) hookSpecs.push({ inline: entryHooks })
+    else warn('the marketplace entry declares "hooks" outside the inline object form, which marketplace entries do not support; ignored')
+  }
+
   return {
     plugin: {
       namespace,
       skillDirs,
       mcpSpecs,
+      hookSpecs,
+      ...(defaultHookFile !== undefined ? { defaultHookFile } : {}),
+      ...(entryHookReplace !== undefined ? { entryHookReplace } : {}),
       unsupported: detectUnsupported(input.pluginRoot, manifest, entry),
     },
     warnings,
@@ -248,6 +297,42 @@ function addMcpSpecs(
   }
 }
 
+/**
+ * A manifest `hooks` value is a .json file path, an inline event map, or an
+ * array mixing both (Claude Code rule). Files wrap the event map in a
+ * top-level "hooks" key; inline objects are the event map itself.
+ */
+function addHookSpecs(
+  value: unknown,
+  label: string,
+  specs: HookSpec[],
+  input: ResolveInput,
+  warn: (m: string) => void,
+): void {
+  if (value === undefined) return
+  const items = Array.isArray(value) ? value : [value]
+  for (const item of items) {
+    if (typeof item === "string") {
+      if (!item.endsWith(".json")) {
+        warn(`${label}: "${item}" is not a .json file; skipped`)
+        continue
+      }
+      const real = resolveInside(input.pluginRoot, item)
+      if (real === undefined) {
+        warn(`${label}: path "${item}" does not exist or escapes the plugin root; skipped`)
+        continue
+      }
+      specs.push({ file: real })
+      continue
+    }
+    if (isPlainObject(item)) {
+      specs.push({ inline: item })
+      continue
+    }
+    warn(`${label}: entries must be .json paths or inline hook configs; one entry skipped`)
+  }
+}
+
 /** Unsupported components: declared in plugin.json or the entry, or present at their default location. */
 function detectUnsupported(
   pluginRoot: string,
@@ -267,7 +352,6 @@ function detectUnsupported(
       }
     }
   }
-  if (existsSync(path.join(pluginRoot, "hooks", "hooks.json"))) found.add("hooks")
   if (isDirectory(path.join(pluginRoot, "commands"))) found.add("commands")
   if (isDirectory(path.join(pluginRoot, "agents"))) found.add("agents")
   if (existsSync(path.join(pluginRoot, ".lsp.json"))) found.add("lspServers")
