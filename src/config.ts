@@ -157,13 +157,16 @@ function parsePlugins(raw: unknown, config: Config, warn: (m: string) => void): 
     const marketplace = marketName
     if (value === false || value === undefined) continue
     if (value === true) {
-      config.plugins.push({ key, plugin, marketplace, mcp: true })
+      config.plugins.push({ key, plugin, marketplace, mcp: true, hooks: true })
       continue
     }
     if (isRecord(value)) {
       if (value["enabled"] !== true) continue // absent/false means off, no warning
       if (value["mcp"] !== undefined && typeof value["mcp"] !== "boolean") {
         warn(`plugin "${key}": "mcp" must be a boolean; treating it as true`)
+      }
+      if (value["hooks"] !== undefined && typeof value["hooks"] !== "boolean") {
+        warn(`plugin "${key}": "hooks" must be a boolean; treating it as true`)
       }
       let namespace: string | undefined
       if (value["namespace"] !== undefined) {
@@ -182,6 +185,7 @@ function parsePlugins(raw: unknown, config: Config, warn: (m: string) => void): 
         plugin,
         marketplace,
         mcp: value["mcp"] !== false,
+        hooks: value["hooks"] !== false,
         ...(namespace !== undefined ? { namespace } : {}),
       })
       continue

@@ -193,7 +193,8 @@ export function buildSnapshot(config: Config, env: SnapshotEnv): Snapshot {
     }
   }
 
-  return { skills, mcp, mcpOwners, loaded, warnings, missing }
+  // TODO(p2-hooks): resolve hooks of enabled plugins (src/hooks.ts).
+  return { skills, mcp, mcpOwners, loaded, hooks: [], warnings, missing }
 }
 
 function loadMarketplace(

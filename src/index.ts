@@ -85,7 +85,7 @@ function sameContent(a: Snapshot, b: Snapshot): boolean {
 }
 
 function emptySnapshot(): Snapshot {
-  return { skills: [], mcp: {}, mcpOwners: {}, loaded: [], warnings: [], missing: [] }
+  return { skills: [], mcp: {}, mcpOwners: {}, loaded: [], hooks: [], warnings: [], missing: [] }
 }
 
 function missingKey(sources: readonly GitSource[]): string {

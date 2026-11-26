@@ -57,7 +57,7 @@ describe("parseConfig", () => {
       },
       plugins: {
         "writing@my-market": true,
-        "deploy@other": { enabled: true, mcp: false },
+        "deploy@other": { enabled: true, mcp: false, hooks: true },
         "legacy@other": false,
       },
       updateIntervalHours: 12,
@@ -69,8 +69,8 @@ describe("parseConfig", () => {
       { name: "local", source: { kind: "local", path: "/abs/path/to/marketplace" } },
     ])
     expect(config.plugins).toEqual([
-      { key: "writing@my-market", plugin: "writing", marketplace: "my-market", mcp: true },
-      { key: "deploy@other", plugin: "deploy", marketplace: "other", mcp: false },
+      { key: "writing@my-market", plugin: "writing", marketplace: "my-market", mcp: true, hooks: true },
+      { key: "deploy@other", plugin: "deploy", marketplace: "other", mcp: false, hooks: true },
     ])
     expect(config.updateIntervalHours).toBe(12)
   })
@@ -157,7 +157,7 @@ describe("parseConfig", () => {
       plugins: { "a@m": { enabled: true, namespace: "写作助手" } },
     })
     // Dropped here, so resolve falls back to the manifest/entry name.
-    expect(config.plugins).toEqual([{ key: "a@m", plugin: "a", marketplace: "m", mcp: true }])
+    expect(config.plugins).toEqual([{ key: "a@m", plugin: "a", marketplace: "m", mcp: true, hooks: true }])
     expect(warnings.length).toBe(1)
     expect(warnings[0]?.message).toContain("normalizes to an empty namespace")
   })
@@ -176,19 +176,19 @@ describe("parseConfig", () => {
     const { config, warnings } = parseConfig({
       plugins: {
         "a@m": { enabled: true },
-        "b@m": { enabled: true, mcp: false, namespace: "Custom NS" },
+        "b@m": { enabled: true, mcp: false, hooks: true, namespace: "Custom NS" },
         "c@m": { enabled: false },
-        "d@m": { mcp: false },
+        "d@m": { mcp: false, hooks: true },
         "e@m": { enabled: true, namespace: 5 },
       },
     })
     expect(warnings.length).toBe(1)
     expect(warnings[0]?.message).toContain('"namespace"')
     expect(config.plugins).toEqual([
-      { key: "a@m", plugin: "a", marketplace: "m", mcp: true },
-      { key: "b@m", plugin: "b", marketplace: "m", mcp: false, namespace: "Custom NS" },
+      { key: "a@m", plugin: "a", marketplace: "m", mcp: true, hooks: true },
+      { key: "b@m", plugin: "b", marketplace: "m", mcp: false, hooks: true, namespace: "Custom NS" },
       // enabled is true, so the plugin loads; only its invalid namespace was dropped.
-      { key: "e@m", plugin: "e", marketplace: "m", mcp: true },
+      { key: "e@m", plugin: "e", marketplace: "m", mcp: true, hooks: true },
     ])
   })
 

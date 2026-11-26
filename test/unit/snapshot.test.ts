@@ -26,6 +26,7 @@ function pluginToggles(plugins: Record<string, unknown>): Pick<Config, "plugins"
       plugin: plugin ?? "",
       marketplace: marketplace ?? "",
       mcp: obj["mcp"] !== false,
+      hooks: obj["hooks"] !== false,
       ...(typeof obj["namespace"] === "string" ? { namespace: obj["namespace"] } : {}),
     })
   }
@@ -194,7 +195,7 @@ describe("buildSnapshot", () => {
   test("a git marketplace that is not on disk yet goes to missing, silently", () => {
     const source: GitSource = { kind: "git", url: "https://github.com/acme/market.git", ref: "main" }
     const config: Config = { marketplaces: [{ name: "gm", source }], plugins: [], updateIntervalHours: 24 }
-    config.plugins.push({ key: "writer@gm", plugin: "writer", marketplace: "gm", mcp: true })
+    config.plugins.push({ key: "writer@gm", plugin: "writer", marketplace: "gm", mcp: true, hooks: true })
     const snap = buildSnapshot(config, makeEnv())
     expect(snap.missing).toEqual([source])
     expect(snap.warnings).toEqual([])
