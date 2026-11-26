@@ -9,6 +9,7 @@ import { mkdirSync } from "node:fs"
 import path from "node:path"
 import { parseConfig } from "./config.ts"
 import { createRepoCache, type SyncResult } from "./git.ts"
+import { hookChangeLines, registerHooks, type HookWiringContext } from "./hook-wiring.ts"
 import { dataRoot } from "./paths.ts"
 import { redactUrls } from "./redact.ts"
 import { buildSnapshot } from "./snapshot.ts"
@@ -50,6 +51,16 @@ function warnAll(warnings: readonly Warning[]): void {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Human-readable list of the hooks that are registered now. Printed once per
+ * distinct set, so `opencode serve --print-logs` shows what a plugin brought.
+ */
+function hookSummary(snapshot: Snapshot): string {
+  return snapshot.hooks
+    .map((hook) => `${hook.owner} ${hook.event}${hook.matcher !== undefined ? ` "${hook.matcher}"` : ""}`)
+    .join("; ")
 }
 
 // --- shared caches ----------------------------------------------------------
@@ -170,13 +181,17 @@ export default Plugin.define({
     let stopped = false
     let timer: ReturnType<typeof setInterval> | undefined
     let running: Promise<void> | undefined
+    let disposeHooks: (() => Promise<void>) | undefined
 
-    const cleanup = () => {
+    const cleanup = async () => {
       stopped = true
       if (timer !== undefined) {
         clearInterval(timer)
         timer = undefined
       }
+      const dispose = disposeHooks
+      disposeHooks = undefined
+      if (dispose !== undefined) await dispose()
     }
 
     try {
@@ -213,6 +228,15 @@ export default Plugin.define({
       let current = safeBuildSnapshot(config, env)
       warnAll(current.warnings)
 
+      let printedHooks = ""
+      const logHooks = (): void => {
+        const summary = hookSummary(current)
+        if (summary === "" || summary === printedHooks) return
+        printedHooks = summary
+        console.info(`${LOG_PREFIX} hooks: ${summary}`)
+      }
+      logHooks()
+
       // Transform callbacks replay on every reload onto a fresh value (OpenCode
       // plugin docs, "Registrations"): they must be synchronous, free of IO, and
       // only copy from `current`. A skill or server dropped from `current` is
@@ -244,6 +268,19 @@ export default Plugin.define({
         "mcp",
       )
 
+      // Hooks are registered once and read `current`; enabling or updating a
+      // plugin never re-registers them. A context without the hook APIs (an
+      // older OpenCode, or a unit-test stub) simply runs no hooks.
+      try {
+        disposeHooks = await registerHooks(
+          ctx as unknown as HookWiringContext,
+          () => current,
+          env.projectDir,
+        )
+      } catch (error) {
+        warn({ scope: "runtime", message: `hook registration failed: ${errorMessage(error)}` })
+      }
+
       const reload = async (): Promise<void> => {
         if (stopped) return
         try {
@@ -259,11 +296,11 @@ export default Plugin.define({
         }
       }
 
-      /** Publish a new snapshot, warning about MCP changes outside the first fill. */
+      /** Publish a new snapshot, warning about MCP and hook changes outside the first fill. */
       const publish = async (next: Snapshot): Promise<void> => {
         if (stopped) return
         const changed = !sameContent(current, next)
-        // mcpChanges itself skips servers of plugins that were not loaded in
+        // mcpChanges and hookChangeLines skip plugins that were not loaded in
         // the previous snapshot, so a first clone stays quiet while a broken
         // marketplace cannot hide changes from the others.
         if (changed) {
@@ -275,7 +312,15 @@ export default Plugin.define({
             })
           }
         }
+        const hookChanges = hookChangeLines(current, next)
+        if (hookChanges.length > 0) {
+          warn({
+            scope: "hooks",
+            message: `Hooks changed after an update: ${hookChanges.join("; ")}. The new hooks are used on the next matching event; set "updateIntervalHours": 0 to stop automatic updates.`,
+          })
+        }
         current = next
+        logHooks()
         if (!changed) return
         if (stopped) return
         await reload()

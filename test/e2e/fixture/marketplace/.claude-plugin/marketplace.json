@@ -4,6 +4,7 @@
   "plugins": [
     { "name": "alpha", "source": "./plugins/alpha" },
     { "name": "beta", "source": "./plugins/beta" },
+    { "name": "hooky", "source": "./plugins/hooky" },
     { "name": "flat-one", "source": "./skills", "skills": ["./first"] },
     { "name": "flat-two", "source": "./skills", "skills": ["./second", "./first"] }
   ]
