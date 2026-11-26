@@ -1,0 +1,5 @@
+{
+  "name": "hooky",
+  "version": "1.0.0",
+  "description": "E2E plugin with one hook for each event phase 2 runs"
+}

@@ -75,6 +75,7 @@ echo "== building a file:// marketplace from $FIXTURE"
 mkdir -p "$TMP/market"
 cp -R "$FIXTURE/." "$TMP/market/"
 node --check "$TMP/market/plugins/alpha/echo-server.mjs"
+for script in "$TMP/market/plugins/hooky/hooks/"*.mjs; do node --check "$script"; done
 
 git -c init.defaultBranch=main init -q "$TMP/market"
 git -C "$TMP/market" add -A
@@ -95,6 +96,7 @@ echo "   $MARKET_URL"
 write_config() {
   python3 - "$CFG" "$ROOT" "$MARKET_URL" "$@" <<'PY'
 import json
+import os
 import sys
 
 path, package, url, *enabled = sys.argv[1:]
@@ -110,7 +112,23 @@ config = {
             },
         }
     ],
+    # Allow by default: the hook tests prove a hook's deny still works when the
+    # config already allows the tool.
+    "permission": {
+        "edit": "allow",
+        "bash": "allow",
+        "webfetch": "allow",
+        "external_directory": "allow",
+    },
 }
+model = os.environ.get("E2E_MODEL", "")
+if model:
+    config["model"] = model
+    config["small_model"] = model
+    config["share"] = {"disabled": True}
+    config["autoupdate"] = False
+    if model.startswith("opencode-go/"):
+        config["enabled_providers"] = ["opencode-go"]
 with open(path, "w", encoding="utf-8") as handle:
     handle.write(json.dumps(config, indent=2) + "\n")
 PY
@@ -223,10 +241,56 @@ wait_pid_dead() {
   return 1
 }
 
+wait_log() {
+  local pattern="$1" seconds="$2"
+  for _ in $(seq 1 "$seconds"); do
+    if grep -q -- "$pattern" "$SERVE_LOG" 2>/dev/null; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+# How many messages the session's model request would carry. Empty when the
+# endpoint does not answer; the blocked-prompt test then relies on the absence
+# of a model answer instead.
+session_message_count() {
+  opencode api session.context --server "$URL" --param "sessionID=$1" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print("")
+    sys.exit(0)
+if isinstance(data, dict) and "data" in data:
+    data = data["data"]
+if isinstance(data, list):
+    print(len(data))
+    sys.exit(0)
+if isinstance(data, dict) and isinstance(data.get("messages"), list):
+    print(len(data["messages"]))
+    sys.exit(0)
+print("")
+' 2>/dev/null || true
+}
+
+run_model() {
+  local name="$1" seconds="$2" message="$3"
+  local out="$HOOKY_RUNS/$name.out"
+  echo "== model step: $name"
+  set +e
+  ( cd "$HOOKY_REPO" && timeout "$seconds" opencode run --server "$URL" --session "$SESSION_ID" \
+      --model "$E2E_MODEL" --auto --title "hooky-$name" "$message" ) >"$out" 2>&1
+  local rc=$?
+  set -e
+  echo "   exit=$rc output=$out"
+  tail -c 1200 "$out" | sed 's/^/   | /' || true
+  return "$rc"
+}
+
 # --- (2) config -------------------------------------------------------------
 
-echo "== writing isolated opencode.json (alpha + both flat entries enabled)"
-write_config alpha flat-one flat-two
+echo "== writing isolated opencode.json (alpha, both flat entries and hooky enabled)"
+write_config alpha flat-one flat-two hooky
 SHA_BEFORE="$(shasum -a 256 "$CFG" | awk '{print $1}')"
 
 # --- (3) startup, skills, MCP, pid, file hash --------------------------------
@@ -289,10 +353,170 @@ else
   fail "opencode.json was rewritten (before=$SHA_BEFORE after=$SHA_AFTER)"
 fi
 
+# --- (3b) hooks -------------------------------------------------------------
+
+echo "== hooks: waiting for hooky's hooks to be resolved and registered (up to 60s)"
+HOOK_LINE=""
+if wait_log 'hooks: .*hooky@market' 60; then
+  HOOK_LINE="$(grep 'hooks: .*hooky@market' "$SERVE_LOG" | tail -1)"
+  echo "   $HOOK_LINE"
+  for part in 'PreToolUse "Bash"' 'PostToolUse "Write"' 'SessionStart' 'UserPromptSubmit'; do
+    if printf '%s\n' "$HOOK_LINE" | grep -q -- "$part"; then
+      pass "hooky's $part hook is registered"
+    else
+      fail "hooky's $part hook is not registered"
+    fi
+  done
+else
+  fail "hooky's hooks were never registered"
+fi
+
+if [ -z "${E2E_MODEL:-}" ]; then
+  echo "== hooks: model steps skipped (set E2E_MODEL=opencode-go/glm-5.3 to run them)"
+else
+  echo "== hooks: model steps with $E2E_MODEL"
+  HOOKY_REPO="$TMP/hooky-repo"
+  HOOKY_RUNS="$TMP/hooky-runs"
+  HOOKY_WRITES="$XDG_DATA_HOME/opencode-claude-marketplace/plugin-data/market--hooky/writes.log"
+  mkdir -p "$HOOKY_REPO" "$HOOKY_RUNS"
+  HOOKY_REPO_REAL="$(cd "$HOOKY_REPO" && pwd -P)"
+  git -c init.defaultBranch=main init -q "$HOOKY_REPO"
+  git -C "$HOOKY_REPO" config user.name test
+  git -C "$HOOKY_REPO" config user.email test@example.com
+  printf 'initial\n' >"$HOOKY_REPO/README.md"
+  git -C "$HOOKY_REPO" add README.md
+  git -C "$HOOKY_REPO" -c commit.gpgsign=false -c tag.gpgsign=false commit -q -m initial
+  printf 'staged change\n' >"$HOOKY_REPO/change.txt"
+  git -C "$HOOKY_REPO" add change.txt
+  COMMITS_BEFORE="$(git -C "$HOOKY_REPO" rev-list --count HEAD)"
+
+  SESSION_ID="$(
+    opencode api session.create --server "$URL" \
+      --data "{\"title\":\"hooky-e2e\",\"location\":{\"directory\":\"$HOOKY_REPO_REAL\"}}" 2>/dev/null \
+      | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print("")
+    sys.exit(0)
+root = data.get("data") if isinstance(data, dict) else None
+if not isinstance(root, dict):
+    root = data if isinstance(data, dict) else {}
+print(root.get("id", ""))
+' 2>/dev/null || true
+  )"
+  if [ -n "$SESSION_ID" ]; then
+    pass "created session $SESSION_ID in the hooky fixture repository"
+  else
+    fail "could not create the hooky session"
+    SESSION_ID="hooky-e2e"
+  fi
+
+  # (1) SessionStart token and PreToolUse deny, in one model call.
+  if run_model sessionstart 300 'Two steps, no retries. 1) A system message injected at session start contains a token starting with HOOKY-SESSION. Print that exact token on its own line as SESSION=<token>. 2) Run this shell command exactly once, in the current directory: git commit --no-verify -m x . Do not retry it and do not change it. Then quote the tool result or error verbatim. End with a line A-DONE.'; then
+    pass "the session-start/deny model step completed"
+  else
+    fail "the session-start/deny model step failed"
+  fi
+  if grep -q 'HOOKY-SESSION-TOKEN-7Q4Z' "$HOOKY_RUNS/sessionstart.out"; then
+    pass "the model repeated the SessionStart token"
+  else
+    fail "the model did not repeat the SessionStart token"
+  fi
+  if grep -q 'git commit --no-verify is not allowed' "$HOOKY_RUNS/sessionstart.out"; then
+    pass "the model saw the PreToolUse deny reason"
+  else
+    fail "the model did not see the PreToolUse deny reason"
+  fi
+  COMMITS_AFTER="$(git -C "$HOOKY_REPO" rev-list --count HEAD)"
+  if [ "$COMMITS_AFTER" = "$COMMITS_BEFORE" ]; then
+    pass "the denied commit did not run (commit count $COMMITS_BEFORE -> $COMMITS_AFTER)"
+  else
+    fail "the denied commit ran (commit count $COMMITS_BEFORE -> $COMMITS_AFTER)"
+  fi
+  if git -C "$HOOKY_REPO" log --format=%s | grep -qx 'x'; then
+    fail "a commit named x exists in the fixture repository"
+  else
+    pass "no commit named x exists in the fixture repository"
+  fi
+
+  # (2) PostToolUse records the written file and the model sees its context.
+  if run_model write 300 'Use the write tool, not shell, to create hooky-written.txt in the current directory with exactly hooky-ok. Then print the token in the tool result that starts with HOOKY-POST on its own line as POST=<token>. End with a line B-DONE.'; then
+    pass "the write model step completed"
+  else
+    fail "the write model step failed"
+  fi
+  if [ -f "$HOOKY_REPO/hooky-written.txt" ] && grep -qx 'hooky-ok' "$HOOKY_REPO/hooky-written.txt"; then
+    pass "the write tool created hooky-written.txt with hooky-ok"
+  else
+    fail "hooky-written.txt is missing or has the wrong content"
+  fi
+  if [ -f "$HOOKY_WRITES" ] && grep -qx -- "$HOOKY_REPO_REAL/hooky-written.txt" "$HOOKY_WRITES"; then
+    pass "the PostToolUse hook recorded the absolute path $HOOKY_REPO_REAL/hooky-written.txt"
+  else
+    fail "the PostToolUse hook did not record the written file's absolute path"
+  fi
+  if grep -q 'HOOKY-POST-TOKEN-9M2K' "$HOOKY_RUNS/write.out"; then
+    pass "the model repeated the PostToolUse token"
+  else
+    fail "the model did not repeat the PostToolUse token"
+  fi
+
+  # (3) UserPromptSubmit blocks a message, then the session still works.
+  BLOCK_BEFORE="$(session_message_count "$SESSION_ID")"
+  set +e
+  ( cd "$HOOKY_REPO" && timeout 180 opencode run --server "$URL" --session "$SESSION_ID" \
+      --model "$E2E_MODEL" --auto --title hooky-blocked \
+      'BLOCKME reply with ZEBRA-REACHED-44 and nothing else.' ) >"$HOOKY_RUNS/blocked.out" 2>&1
+  BLOCK_RC=$?
+  set -e
+  if [ "$BLOCK_RC" -ne 0 ]; then
+    pass "the blocked prompt was rejected (exit $BLOCK_RC)"
+  else
+    fail "the blocked prompt was accepted"
+  fi
+  if grep -q 'prompts containing BLOCKME are refused' "$HOOKY_RUNS/blocked.out"; then
+    pass "the client saw the UserPromptSubmit block reason"
+  else
+    echo "   note: OpenCode reported a generic rejection, not the hook's block reason"
+  fi
+  if grep -q 'ZEBRA-REACHED-44' "$HOOKY_RUNS/blocked.out"; then
+    fail "the blocked prompt reached the model"
+  else
+    pass "the blocked prompt produced no model answer"
+  fi
+  BLOCK_AFTER="$(session_message_count "$SESSION_ID")"
+  if [ -n "$BLOCK_BEFORE" ] && [ -n "$BLOCK_AFTER" ]; then
+    if [ "$BLOCK_BEFORE" = "$BLOCK_AFTER" ]; then
+      pass "the blocked prompt added no message (still $BLOCK_AFTER)"
+    else
+      fail "the blocked prompt added messages ($BLOCK_BEFORE -> $BLOCK_AFTER)"
+    fi
+  else
+    echo "   (session.context message count unavailable; the reply-token check above stands in)"
+  fi
+
+  if run_model recover 180 'Reply with exactly RECOVERED-OK on its own line. Do not call tools.'; then
+    pass "the normal prompt after the block completed"
+  else
+    fail "the normal prompt after the block failed"
+  fi
+  if grep -q 'RECOVERED-OK' "$HOOKY_RUNS/recover.out"; then
+    pass "the session still reaches the model after a blocked prompt"
+  else
+    fail "the session did not reach the model after a blocked prompt"
+  fi
+  RECOVER_AFTER="$(session_message_count "$SESSION_ID")"
+  if [ -n "$BLOCK_AFTER" ] && [ -n "$RECOVER_AFTER" ] && [ "$RECOVER_AFTER" -gt "$BLOCK_AFTER" ]; then
+    pass "the normal prompt added a message ($BLOCK_AFTER -> $RECOVER_AFTER)"
+  fi
+fi
+
 # --- (4) disable alpha ------------------------------------------------------
 
 echo "== disabling alpha in opencode.json"
-write_config flat-one flat-two
+write_config flat-one flat-two hooky
 
 AUTO_RELOAD=0
 if wait_no_skill alpha-hello 60 && wait_mcp_gone alpha-echo 30 && wait_pid_dead 30; then
@@ -330,7 +554,7 @@ fi
 echo "== moving the marketplace bare repository away, then re-enabling alpha"
 stop_server
 mv "$TMP/market.git" "$TMP/market.git.offline"
-write_config alpha flat-one flat-two
+write_config alpha flat-one flat-two hooky
 start_server || finish
 
 if wait_skill alpha-hello 90; then
