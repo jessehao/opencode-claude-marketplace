@@ -1,6 +1,6 @@
 # Design: Claude Code hooks in OpenCode (phase 2)
 
-Status: draft. Builds on [design.md](design.md) (phase 1). Facts marked **[spike]** come from an API
+Status: implemented (phase 2). Builds on [design.md](design.md) (phase 1). Facts marked **[spike]** come from an API
 spike on OpenCode 2.4 (2026-11-26); Claude Code behaviour is cited from its hooks reference
 (<https://code.claude.com/docs/en/hooks.md>), named "the hooks reference" below.
 
@@ -149,9 +149,9 @@ The same call ID is never run through PreToolUse hooks twice.
 | Claude event | OpenCode | Effect of the hook result |
 | --- | --- | --- |
 | PreToolUse | `ctx.tool.hook("execute.before")` records `{tool, input, sessionID}` by call ID; `ctx.permission.hook("evaluate")` looks it up by `source.id` (falling back to `metadata.input` / `resources`), runs the hooks and sets `effect` **[spike: before runs first, same call ID; evaluate fires for every tool, MCP calls inside Code Mode included, even when the config allows]** | Block (exit 2, or `permissionDecision: "deny"`, or `decision: "block"`): `effect = "deny"`, `message` = the reason; the model sees it as a permission rejection. `"ask"`: `effect = "ask"`. `"allow"` does not change OpenCode's own decision (a compatibility difference, logged once per hook). `updatedInput` unsupported (warning). Precedence deny > ask > allow. |
-| PostToolUse | `ctx.tool.hook("execute.after")` with `status: "completed"` | `additionalContext` is appended to the tool result as a text part `[hook <plugin>] …`; a `decision: "block"` reason or exit-2 stderr as `[hook <plugin> reported a problem] …`, so the model does not read it as tool output. `updatedToolOutput` unsupported. Errors (`status: "error"`) do not run PostToolUse. |
+| PostToolUse | `ctx.tool.hook("execute.after")` with `status: "completed"` | `additionalContext` is appended to the tool result as a text part `[hook <plugin>@<marketplace>] …`; a `decision: "block"` reason or exit-2 stderr as `[hook <plugin>@<marketplace> reported a problem] …`, so the model does not read it as tool output. `updatedToolOutput` unsupported. Errors (`status: "error"`) do not run PostToolUse. |
 | SessionStart | `ctx.session.hook("context")`: on the first model call of a session the plugin runs the SessionStart hooks once (cached promise per session) and pushes their output as a system part on every call of that session | Plain stdout on exit 0, or `hookSpecificOutput.additionalContext`, each capped at 10,000 characters. |
-| UserPromptSubmit | `ctx.session.hook("prompt")` | Plain stdout or `additionalContext` is appended to the prompt as a text part. A block throws an error with the reason: OpenCode has no typed rejection, so the message never reaches the model and the client sees the error **[spike]**. The end-to-end test checks that the session stays usable afterwards; if it does not, blocking is dropped to a warning and documented. |
+| UserPromptSubmit | `ctx.session.hook("prompt")` | Plain stdout or `additionalContext` is appended to the prompt as a text part. A block throws an error with the reason: OpenCode has no typed rejection, so the message never reaches the model and the session stays usable **[e2e]**. Clients show only a generic error, so the reason is also logged. |
 
 ## Safety
 

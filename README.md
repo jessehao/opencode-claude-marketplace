@@ -73,7 +73,7 @@ Claude Code work unchanged:
 | `PreToolUse` | Runs before every matching tool call. A block (exit code 2 or a `deny` decision) stops the call and the model sees the reason; `ask` asks you |
 | `PostToolUse` | Runs after a matching call succeeds; extra context and problems it reports are added to the tool result |
 | `SessionStart` | Runs once per session, before the first model call; its output stays in the model's context |
-| `UserPromptSubmit` | Runs on each message you send; its output is added to the message, and a block stops the message with the reason |
+| `UserPromptSubmit` | Runs on each message you send; its output is added to the message. A block keeps the message from the model; OpenCode shows only a generic error, and the reason is in the server log |
 
 OpenCode's tools are presented to hooks under Claude Code's names and input fields (`shell` as
 `Bash`, `read` as `Read` with `file_path`, MCP tools as `mcp__<server>__<tool>`, and so on), so

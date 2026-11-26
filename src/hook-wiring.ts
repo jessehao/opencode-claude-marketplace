@@ -456,7 +456,9 @@ export async function registerHooks(
     }
     if (block !== undefined) {
       // OpenCode has no typed prompt rejection: throwing keeps the message
-      // away from the model and surfaces the error to the client.
+      // away from the model, but clients only show a generic error (measured
+      // on 2.4), so the reason also goes to the server log.
+      console.warn(`[claude-marketplace] UserPromptSubmit blocked a message: ${block}`)
       throw new Error(block)
     }
   }
